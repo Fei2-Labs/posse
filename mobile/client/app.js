@@ -14,7 +14,7 @@ let token = localStorage.getItem('duocli_token') || '';
 let currentSessionId = null;
 let sseSource = null;
 // bump in lockstep with sw.js CACHE_NAME so a stale client cache is visible
-const CLIENT_BUILD = 'posse-v28';
+const CLIENT_BUILD = 'posse-v29';
 let lastServerInfo = null;
 
 // xterm.js 相关
@@ -1847,6 +1847,8 @@ const acpHelpers = window.PosseAcpHelpers || {
   toolKindEmoji: () => '🔧',
   toolContentPreview: () => '',
   isInternalTaskNotification: () => false,
+  swipeBackButtonId: () => null,
+  renderConfigControls: () => '',
 };
 
 // Check whether a preset command is ACP-eligible, then create an ACP session
@@ -1916,6 +1918,13 @@ function connectAcpSse(sessionId) {
     try {
       const updates = JSON.parse(e.data);
       if (Array.isArray(updates)) {
+        // Replay is the full transcript (also on SSE reconnect): start from a clean list.
+        if (updates.length > 0) {
+          $('acp-messages').innerHTML = '';
+          acpToolCallEls = new Map();
+          acpCurrentMsgEl = null;
+          acpCurrentUserMsgEl = null;
+        }
         for (const update of updates) handleAcpUpdate(update);
         acpScrollToBottom();
       }
@@ -2345,25 +2354,13 @@ function renderAcpStatusbar() {
   const bar = $('acp-statusbar');
   if (!bar) return;
 
-  // Mode label from config options or current_mode_update
-  let modeLabel = '';
-  const modeOption = acpConfigOptions.find(o => o.id === 'mode' || o.category === 'mode');
-  if (modeOption && modeOption.type === 'select') {
-    const flatOpts = modeOption.options.flatMap(o => o.group ? o.options : [o]);
-    const currentId = acpCurrentModeId || modeOption.currentValue;
-    const current = flatOpts.find(o => o.value === currentId);
-    modeLabel = current ? (current.name || current.value || '') : '';
-  }
-
   const ctxHtml = acpContextUsage
     ? `<span class="acp-sb-ctx-mobile" title="Context: ${formatTokens(acpContextUsage.used)}/${formatTokens(acpContextUsage.size)}">` +
       `<div class="acp-sb-ctx-bar-mobile"><div class="acp-sb-ctx-fill-mobile" style="width:${acpContextUsage.percentage}%;background:${acpContextUsage.percentage > 80 ? 'var(--red, #e5484d)' : acpContextUsage.percentage > 60 ? 'var(--yellow, #f5a524)' : 'var(--green, #3dd68c)'}"></div></div>` +
       `<span>${formatTokens(acpContextUsage.used)}/${formatTokens(acpContextUsage.size)}</span></span>`
     : '';
 
-  const modeHtml = modeLabel
-    ? `<span class="acp-sb-mode-mobile">${acpHelpers.escapeHtml(modeLabel)}</span>`
-    : '';
+  const modeHtml = acpHelpers.renderConfigControls(acpConfigOptions, acpCurrentModeId);
 
   const cmdsHtml = acpAvailableCommands.length
     ? `<span class="acp-sb-commands-mobile">${acpHelpers.escapeHtml(acpAvailableCommands.slice(0, 5).map(c => '/' + (c.name || '')).join('  '))}</span>`
@@ -2371,6 +2368,30 @@ function renderAcpStatusbar() {
 
   bar.innerHTML = modeHtml + ctxHtml + cmdsHtml;
 }
+
+// Model / context / mode pickers in the status bar write through to the agent (#123).
+async function setAcpConfigOption(configId, value) {
+  if (!acpSessionId) return;
+  try {
+    const res = await api(`/api/acp/sessions/${acpSessionId}/config`, {
+      method: 'POST',
+      body: JSON.stringify({ configId, value }),
+    });
+    if (res && Array.isArray(res.configOptions)) acpConfigOptions = res.configOptions;
+  } catch (e) {
+    addAcpSystemMessage(`Failed to change ${configId}: ${e.message}`);
+  }
+  renderAcpStatusbar();
+}
+
+$('acp-statusbar').addEventListener('change', (e) => {
+  const sel = e.target.closest('select[data-config-id]');
+  if (sel) setAcpConfigOption(sel.dataset.configId, sel.value);
+});
+$('acp-statusbar').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-config-id]');
+  if (btn) setAcpConfigOption(btn.dataset.configId, btn.dataset.configBool !== '1');
+});
 
 // Initialize status bar state on session open
 function resetAcpStatusbarState() {
@@ -2667,9 +2688,11 @@ if (window.visualViewport) {
   const DIST = 70;        // min horizontal travel
   let sx = 0, sy = 0, tracking = false;
   function backFor(pageId) {
-    if (pageId === 'detail-page') { const b = $('back-btn'); if (b) b.click(); return true; }
-    if (pageId === 'chat-detail-page') { const b = $('chat-back-btn'); if (b) b.click(); return true; }
-    return false;
+    const btnId = acpHelpers.swipeBackButtonId(pageId);
+    if (!btnId) return false;
+    const b = $(btnId);
+    if (b) b.click();
+    return true;
   }
   document.addEventListener('touchstart', (e) => {
     if (e.touches.length !== 1) { tracking = false; return; }
@@ -2683,7 +2706,7 @@ if (window.visualViewport) {
     const t = e.changedTouches[0];
     const dx = t.clientX - sx, dy = t.clientY - sy;
     if (dx > DIST && Math.abs(dx) > Math.abs(dy) * 2) {
-      const page = ['detail-page', 'chat-detail-page'].find(id => $(id) && $(id).classList.contains('active'));
+      const page = ['detail-page', 'acp-detail-page', 'chat-detail-page'].find(id => $(id) && $(id).classList.contains('active'));
       if (page) backFor(page);
     }
   }, { passive: true });

@@ -1356,6 +1356,22 @@ export function startRemoteServer(
   });
 
   // Cancel the current prompt of an ACP session.
+  // Change a per-session config option (model, context window, mode, ...) from mobile (#123).
+  app.post('/api/acp/sessions/:id/config', async (req, res) => {
+    if (!cachedAcpManager) { res.status(503).json({ error: 'ACP unavailable' }); return; }
+    const { configId, value } = req.body || {};
+    if (typeof configId !== 'string' || !configId || (typeof value !== 'string' && typeof value !== 'boolean')) {
+      res.status(400).json({ error: 'configId (string) and value (string|boolean) are required' });
+      return;
+    }
+    try {
+      const configOptions = await cachedAcpManager.setConfigOption(req.params.id, configId, value);
+      res.json({ ok: true, configOptions });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message || String(e) });
+    }
+  });
+
   app.post('/api/acp/sessions/:id/cancel', async (req, res) => {
     if (!cachedAcpManager) { res.status(503).json({ error: 'ACP unavailable' }); return; }
     try {
@@ -1467,8 +1483,9 @@ export function startRemoteServer(
       'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
-    // Drain any replay updates buffered during session/load, then stream live events.
-    const replayUpdates = cachedAcpManager.drainReplay(sessionId);
+    // Send the full transcript so (re)opening a live session is never blank (#123); this
+    // also releases updates buffered during session/load, then live events stream below.
+    const replayUpdates = cachedAcpManager.getHistory(sessionId);
     if (replayUpdates.length > 0) {
       res.write(`event: acp:replay\ndata: ${JSON.stringify(replayUpdates)}\n\n`);
     }
