@@ -1467,8 +1467,9 @@ export function startRemoteServer(
       'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
-    // Drain any replay updates buffered during session/load, then stream live events.
-    const replayUpdates = cachedAcpManager.drainReplay(sessionId);
+    // Send the full transcript so (re)opening a live session is never blank (#123); this
+    // also releases updates buffered during session/load, then live events stream below.
+    const replayUpdates = cachedAcpManager.getHistory(sessionId);
     if (replayUpdates.length > 0) {
       res.write(`event: acp:replay\ndata: ${JSON.stringify(replayUpdates)}\n\n`);
     }

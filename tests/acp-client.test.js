@@ -39,6 +39,7 @@ function loadAcpClientModule() {
 
 const {
   AcpReplayBuffer,
+  AcpManager,
   getAcpCommand,
   isAcpEligible,
   preferredFullAccessConfig,
@@ -275,4 +276,22 @@ test('ACP prompt validation rejects unserializable payloads without serializing 
 test('ACP prompt sends the validated structured payload directly to the ACP request method', () => {
   assert.match(acpClientSource, /session\.context\.request\(acp\.methods\.agent\.session\.prompt, payload\)/);
   assert.doesNotMatch(acpClientSource, /JSON\.stringify\(.*prompt/);
+});
+
+// #123 symptom 2: re-opening a live ACP session from mobile must replay its transcript.
+test('AcpManager.getHistory returns the full transcript, including load-time buffered updates', () => {
+  const live = [];
+  const manager = new AcpManager((id, u) => live.push(u), () => {}, () => {});
+  const buffer = new AcpReplayBuffer();
+  manager.sessions.set('s1', { process: null, context: null, info: {}, replayBuffer: buffer, history: [], browserInstructionsSent: false });
+  const a = { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hi' } };
+  const b = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello' } };
+  manager.handleSessionUpdate('s1', a); // captured by the load buffer, not fanned out
+  assert.deepEqual(live, []);
+  assert.deepEqual(manager.getHistory('s1'), [a]);
+  assert.equal(manager.sessions.get('s1').replayBuffer, null);
+  manager.handleSessionUpdate('s1', b); // live now
+  assert.deepEqual(live, [b]);
+  assert.deepEqual(manager.getHistory('s1'), [a, b]); // second open still sees everything
+  assert.deepEqual(manager.getHistory('missing'), []);
 });

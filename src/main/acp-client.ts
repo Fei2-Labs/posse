@@ -630,6 +630,8 @@ export interface AcpRemoteListener {
   onPermissionRequest?: (id: string, toolCallId: string, toolName: string, options: PermissionOption[]) => void;
 }
 
+const ACP_HISTORY_LIMIT = 5000;
+
 export class AcpReplayBuffer {
   private updates: SessionUpdate[] = [];
 
@@ -650,6 +652,8 @@ export class AcpManager {
     context: ClientContext | null;
     info: AcpSessionInfo;
     replayBuffer: AcpReplayBuffer | null;
+    // Bounded transcript for remote clients that open (or re-open) a live session (#123).
+    history: SessionUpdate[];
     browserInstructionsSent: boolean;
   }>();
   private onUpdate: AcpUpdateHandler;
@@ -673,7 +677,13 @@ export class AcpManager {
   private readonly autoAllowPermissions: boolean;
 
   private handleSessionUpdate(id: string, update: SessionUpdate): void {
-    const replayBuffer = this.sessions.get(id)?.replayBuffer;
+    const entry = this.sessions.get(id);
+    if (entry) {
+      entry.history.push(update);
+      // shortcut: drop oldest updates past the cap; upgrade to chunk-coalescing if long sessions truncate visibly.
+      if (entry.history.length > ACP_HISTORY_LIMIT) entry.history.splice(0, entry.history.length - ACP_HISTORY_LIMIT);
+    }
+    const replayBuffer = entry?.replayBuffer;
     if (replayBuffer) {
       replayBuffer.capture(update);
       return;
@@ -942,6 +952,7 @@ export class AcpManager {
       context: null,
       info,
       replayBuffer: null,
+      history: [],
       browserInstructionsSent: false,
     });
     this.advanceStartup(id, startup, 'connecting', info);
@@ -1178,6 +1189,18 @@ export class AcpManager {
     return updates;
   }
 
+  /**
+   * Full transcript of a live session for a remote client opening it (#123). Also releases
+   * the load-time replay buffer, whose updates are already part of the history.
+   */
+  getHistory(id: string): SessionUpdate[] {
+    const entry = this.sessions.get(id);
+    if (!entry) return [];
+    entry.replayBuffer?.take();
+    entry.replayBuffer = null;
+    return entry.history.slice();
+  }
+
   /** List ACP sessions persisted to disk (for the mobile recent list + resume). */
   listStoredSessions(): AcpStoredSession[] {
     return listAcpSessions();
@@ -1258,6 +1281,7 @@ export class AcpManager {
       context: null,
       info,
       replayBuffer,
+      history: [],
       browserInstructionsSent: false,
     });
     this.advanceStartup(id, startup, 'connecting', info);

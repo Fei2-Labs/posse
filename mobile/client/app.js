@@ -1917,6 +1917,13 @@ function connectAcpSse(sessionId) {
     try {
       const updates = JSON.parse(e.data);
       if (Array.isArray(updates)) {
+        // Replay is the full transcript (also on SSE reconnect): start from a clean list.
+        if (updates.length > 0) {
+          $('acp-messages').innerHTML = '';
+          acpToolCallEls = new Map();
+          acpCurrentMsgEl = null;
+          acpCurrentUserMsgEl = null;
+        }
         for (const update of updates) handleAcpUpdate(update);
         acpScrollToBottom();
       }
