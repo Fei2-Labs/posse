@@ -76,6 +76,13 @@ function runGit(cwd: string, args: string[]): Promise<string> {
 }
 
 async function resolveUncached(cwd: string): Promise<string> {
+  // A deleted/moved/unmounted folder cannot be a git checkout: skip both git subprocesses.
+  // shortcut: fs.access has no timeout, so a hung network mount can stall here; add a race if seen.
+  try {
+    await fs.access(cwd);
+  } catch {
+    return cwd;
+  }
   let output: string;
   let absoluteOutput = true;
   try {

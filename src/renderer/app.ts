@@ -5,6 +5,7 @@ import type { ContentBlock, PermissionOption, SessionConfigOption, SessionUpdate
 import { createFilePreview, isPreviewableExt, type FilePreview } from './file-preview';
 import { getAgentLogo } from './agent-logos';
 import { cleanupStaleProjectPersistence, normalizeProjectsListPayload } from './project-persistence';
+import { projectLabelSuffixes } from './project-labels';
 import { BareOscColorResponseFilter } from './terminal-output-filter';
 import { resolveActiveLiveSessionId } from './session-selection';
 import {
@@ -647,7 +648,7 @@ interface BackendProjectSession {
   children?: BackendProjectSession[];
 }
 interface BackendProjectAgent { agent: ProjectsAgentId; sessions: BackendProjectSession[] }
-interface BackendProject { path: string; name: string; aliases: string[]; agents: BackendProjectAgent[]; lastActiveMs: number }
+interface BackendProject { path: string; name: string; aliases: string[]; agents: BackendProjectAgent[]; lastActiveMs: number; missing?: boolean }
 
 // Normalized-path -> backend project record (merged with user-added folders in refreshProjectsData)
 const backendProjects: Map<string, BackendProject> = new Map();
@@ -1108,6 +1109,20 @@ function renameProject(projPath: string): void {
     input.addEventListener('blur', commit);
     break;
   }
+}
+
+// Parent-segment suffix for projects sharing a basename. Memoized per `projects` array state.
+let labelSuffixMemo: { ref: ProjectEntry[]; len: number; map: Map<string, string> } | null = null;
+function projectLabelSuffix(p: ProjectEntry): string {
+  if (!labelSuffixMemo || labelSuffixMemo.ref !== projects || labelSuffixMemo.len !== projects.length) {
+    labelSuffixMemo = { ref: projects, len: projects.length, map: projectLabelSuffixes(projects.map((x) => x.path)) };
+  }
+  return labelSuffixMemo.map.get(p.path) || '';
+}
+
+// True when the backend reported this project's folder as absent (deleted, moved, unmounted).
+function isProjectMissing(p: ProjectEntry): boolean {
+  return backendProjects.get(canonicalProjectKey(p.path))?.missing === true;
 }
 
 function projectDisplayName(p: ProjectEntry): string {
@@ -4635,7 +4650,8 @@ function renderProjectEntry(p: ProjectEntry, activeId: string | null): void {
 
   const isSelected = selectedProjectPath != null && canonicalProjectKey(selectedProjectPath) === key;
   const row = document.createElement('div');
-  row.className = 'nav-project-row' + (isExpanded ? ' expanded' : '') + (isSelected ? ' selected' : '');
+  const missing = isProjectMissing(p);
+  row.className = 'nav-project-row' + (isExpanded ? ' expanded' : '') + (isSelected ? ' selected' : '') + (missing ? ' nav-project-missing' : '');
 
   const icon = document.createElement('span');
   icon.className = 'nav-project-icon';
@@ -4644,7 +4660,24 @@ function renderProjectEntry(p: ProjectEntry, activeId: string | null): void {
   const nameSpan = document.createElement('span');
   nameSpan.className = 'nav-project-name';
   nameSpan.textContent = projectDisplayName(p);
-  nameSpan.title = p.path;
+  nameSpan.title = missing ? `Folder not found: ${p.path} (deleted, moved or drive not mounted)` : p.path;
+  // Same-name projects: show the distinguishing parent folder(s) after the name.
+  const suffix = p.name ? '' : projectLabelSuffix(p);
+  if (suffix) {
+    const suffixSpan = document.createElement('span');
+    suffixSpan.className = 'nav-project-suffix';
+    suffixSpan.textContent = ` — ${suffix}`;
+    nameSpan.appendChild(suffixSpan);
+  }
+  let missingIcon: HTMLElement | null = null;
+  if (missing) {
+    const warn = document.createElement('span');
+    warn.className = 'nav-project-missing-icon';
+    warn.textContent = '⚠';
+    warn.title = nameSpan.title;
+    warn.setAttribute('aria-label', 'Folder missing');
+    missingIcon = warn;
+  }
 
   // Uncommitted-changes badge (#31): a small dot shown only when the project's git working
   // tree is dirty. Sync cache read — fetches are driven by explicit triggers, never here.
@@ -4688,6 +4721,7 @@ function renderProjectEntry(p: ProjectEntry, activeId: string | null): void {
   actions.appendChild(newBtn);
 
   row.appendChild(icon);
+  if (missingIcon) row.appendChild(missingIcon);
   row.appendChild(nameSpan);
   if (dirtyBadge) row.appendChild(dirtyBadge);
   row.appendChild(actions);

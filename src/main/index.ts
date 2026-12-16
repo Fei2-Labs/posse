@@ -1720,6 +1720,8 @@ type ProjectEntry = {
   aliases: string[];
   agents: Array<{ agent: ProjectsAgentId; sessions: ProjectSession[] }>;
   lastActiveMs: number;
+  /** True when the project folder does not exist on disk (deleted, moved or unmounted). Display-only; never auto-removed. */
+  missing: boolean;
 };
 
 type ProjectsListResponse = {
@@ -2648,7 +2650,10 @@ async function buildProjectsList(
       if (capped.length > 0) lastActiveMs = Math.max(lastActiveMs, capped[0].mtimeMs);
       agents.push({ agent, sessions: capped });
     }
-    projects.push({ path: b.path, name: b.name, aliases: Array.from(b.aliases), agents, lastActiveMs });
+    projects.push({
+      path: b.path, name: b.name, aliases: Array.from(b.aliases), agents, lastActiveMs,
+      missing: b.path !== '' && !fs.existsSync(b.path),
+    });
   }
   projects.sort((a, b) => b.lastActiveMs - a.lastActiveMs);
   return { projects, staleProjectPaths: Array.from(staleEphemeralPaths) };
@@ -2785,7 +2790,7 @@ async function buildRemoteProjectsList(
       if (capped.length > 0) lastActiveMs = Math.max(lastActiveMs, capped[0].mtimeMs);
       agents.push({ agent, sessions: capped });
     }
-    projects.push({ path: b.path, name: b.name, aliases: Array.from(b.aliases), agents, lastActiveMs });
+    projects.push({ path: b.path, name: b.name, aliases: Array.from(b.aliases), agents, lastActiveMs, missing: false });
   }
   projects.sort((a, b) => b.lastActiveMs - a.lastActiveMs);
   return projects;

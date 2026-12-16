@@ -5297,3 +5297,19 @@ details[open] > summary .acp-disclosure-chevron { transform: rotate(90deg); }
 .nav-session-selectable:hover .nav-session-action,
 .nav-session-selectable .nav-session-action { display: none; }
 .nav-session.nav-session-selected { background: var(--hover-bg); }
+
+/* Project whose folder no longer exists (#130): dimmed + warning, never auto-removed. */
+.nav-project-missing .nav-project-name,
+.nav-project-missing .nav-project-icon {
+  opacity: 0.55;
+}
+.nav-project-missing-icon {
+  flex-shrink: 0;
+  color: var(--accent-amber, #e2a336);
+  font-size: 12px;
+  line-height: 1;
+}
+.nav-project-suffix {
+  font-weight: 400;
+  opacity: 0.6;
+}
