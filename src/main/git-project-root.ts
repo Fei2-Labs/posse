@@ -1,5 +1,6 @@
 import { execFile } from 'child_process';
 import { promises as fs } from 'fs';
+import { checkPathPresence } from './path-presence';
 import path from 'path';
 
 export type GitProjectRootResult = {
@@ -76,6 +77,8 @@ function runGit(cwd: string, args: string[]): Promise<string> {
 }
 
 async function resolveUncached(cwd: string): Promise<string> {
+  // A deleted/moved/unmounted/hung folder cannot be inspected: skip both git subprocesses.
+  if (await checkPathPresence(cwd) !== 'present') return cwd;
   let output: string;
   let absoluteOutput = true;
   try {

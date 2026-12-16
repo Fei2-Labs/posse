@@ -16,6 +16,7 @@ import {
   resolveGitProjectRoots,
   type ExplicitProjectPathMapping,
 } from './git-project-root';
+import { checkPathsPresence } from './path-presence';
 import { loadOrCreatePtyDaemonConfig } from './pty-daemon-config';
 import { loadSubscriptionToken, saveSubscriptionToken, clearSubscriptionToken, subscriptionTokenStatus } from './subscription-token';
 import { AIConfigManager } from './ai-config';
@@ -1720,6 +1721,10 @@ type ProjectEntry = {
   aliases: string[];
   agents: Array<{ agent: ProjectsAgentId; sessions: ProjectSession[] }>;
   lastActiveMs: number;
+  /** True when the project folder does not exist on disk (deleted, moved or unmounted). Display-only; never auto-removed. */
+  missing: boolean;
+  /** True when presence could not be determined (timeout/IO error, e.g. hung mount). Shown as unreachable, not missing. */
+  presenceUnknown?: boolean;
 };
 
 type ProjectsListResponse = {
@@ -2635,6 +2640,7 @@ async function buildProjectsList(
     bucket.agentMap.set('codex', topLevel);
   }
 
+  const presence = await checkPathsPresence(Array.from(buckets.values(), (b) => b.path));
   const projects: ProjectEntry[] = [];
   for (const b of buckets.values()) {
     const agents: ProjectEntry['agents'] = [];
@@ -2648,7 +2654,11 @@ async function buildProjectsList(
       if (capped.length > 0) lastActiveMs = Math.max(lastActiveMs, capped[0].mtimeMs);
       agents.push({ agent, sessions: capped });
     }
-    projects.push({ path: b.path, name: b.name, aliases: Array.from(b.aliases), agents, lastActiveMs });
+    projects.push({
+      path: b.path, name: b.name, aliases: Array.from(b.aliases), agents, lastActiveMs,
+      missing: presence.get(b.path) === 'missing',
+      presenceUnknown: presence.get(b.path) === 'unknown',
+    });
   }
   projects.sort((a, b) => b.lastActiveMs - a.lastActiveMs);
   return { projects, staleProjectPaths: Array.from(staleEphemeralPaths) };
@@ -2785,7 +2795,7 @@ async function buildRemoteProjectsList(
       if (capped.length > 0) lastActiveMs = Math.max(lastActiveMs, capped[0].mtimeMs);
       agents.push({ agent, sessions: capped });
     }
-    projects.push({ path: b.path, name: b.name, aliases: Array.from(b.aliases), agents, lastActiveMs });
+    projects.push({ path: b.path, name: b.name, aliases: Array.from(b.aliases), agents, lastActiveMs, missing: false });
   }
   projects.sort((a, b) => b.lastActiveMs - a.lastActiveMs);
   return projects;
