@@ -1356,6 +1356,22 @@ export function startRemoteServer(
   });
 
   // Cancel the current prompt of an ACP session.
+  // Change a per-session config option (model, context window, mode, ...) from mobile (#123).
+  app.post('/api/acp/sessions/:id/config', async (req, res) => {
+    if (!cachedAcpManager) { res.status(503).json({ error: 'ACP unavailable' }); return; }
+    const { configId, value } = req.body || {};
+    if (typeof configId !== 'string' || !configId || (typeof value !== 'string' && typeof value !== 'boolean')) {
+      res.status(400).json({ error: 'configId (string) and value (string|boolean) are required' });
+      return;
+    }
+    try {
+      const configOptions = await cachedAcpManager.setConfigOption(req.params.id, configId, value);
+      res.json({ ok: true, configOptions });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message || String(e) });
+    }
+  });
+
   app.post('/api/acp/sessions/:id/cancel', async (req, res) => {
     if (!cachedAcpManager) { res.status(503).json({ error: 'ACP unavailable' }); return; }
     try {

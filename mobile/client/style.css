@@ -1676,8 +1676,14 @@ header h2 {
 .acp-statusbar-mobile {
   flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 4px 10px;
   background: var(--bg2); border-top: 1px solid var(--border);
-  font-size: 11px; color: var(--text2); overflow-x: auto; white-space: nowrap;
+  font-size: 12px; color: var(--text2); overflow-x: auto; white-space: nowrap;
 }
+.acp-sb-select-mobile, .acp-sb-toggle-mobile {
+  flex: 0 0 auto; max-width: 46vw; min-height: 32px; padding: 2px 8px; border-radius: 6px;
+  background: var(--bg3); color: var(--text); border: 1px solid var(--border);
+  font: inherit; font-weight: 500; text-overflow: ellipsis;
+}
+.acp-sb-toggle-mobile.on { border-color: var(--green, #3dd68c); color: var(--green, #3dd68c); }
 .acp-sb-mode-mobile {
   flex: 0 0 auto; padding: 2px 8px; border-radius: 6px;
   background: var(--bg3); border: 1px solid var(--border); font-weight: 500;
@@ -1685,6 +1691,6 @@ header h2 {
 .acp-sb-ctx-mobile { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; }
 .acp-sb-ctx-bar-mobile { width: 60px; height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
 .acp-sb-ctx-fill-mobile { height: 100%; border-radius: 2px; transition: width 0.3s; }
-.acp-sb-commands-mobile { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; font-size: 11px; }
+.acp-sb-commands-mobile { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 
 

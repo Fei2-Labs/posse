@@ -130,7 +130,30 @@
     return SWIPE_BACK_BUTTONS[pageId] || null;
   }
 
+  // Per-session config controls (model, context window, mode, ...) for the status bar (#123).
+  // Selects become native <select> pickers, booleans become toggle buttons. `modeId` overrides
+  // the current value of the mode option (current_mode_update arrives separately).
+  function renderConfigControls(options, modeId) {
+    return (Array.isArray(options) ? options : []).map((opt) => {
+      if (!opt || !opt.id) return '';
+      const label = escapeHtml(opt.name || opt.id);
+      const id = escapeHtml(opt.id);
+      if (opt.type === 'boolean') {
+        const on = opt.currentValue === true;
+        return `<button type="button" class="acp-sb-toggle-mobile${on ? ' on' : ''}" data-config-id="${id}" data-config-bool="${on ? '1' : '0'}" aria-pressed="${on}">${label}</button>`;
+      }
+      if (opt.type !== 'select' || !Array.isArray(opt.options)) return '';
+      const current = (opt.id === 'mode' || opt.category === 'mode') && modeId ? modeId : opt.currentValue;
+      const renderOpt = (o) => `<option value="${escapeHtml(o.value)}"${o.value === current ? ' selected' : ''}>${escapeHtml(o.name || o.value)}</option>`;
+      const body = opt.options.map((o) => o.group
+        ? `<optgroup label="${escapeHtml(o.name || o.group)}">${(o.options || []).map(renderOpt).join('')}</optgroup>`
+        : renderOpt(o)).join('');
+      return `<select class="acp-sb-select-mobile" data-config-id="${id}" aria-label="${label}">${body}</select>`;
+    }).join('');
+  }
+
   return {
+    renderConfigControls,
     swipeBackButtonId,
     escapeHtml,
     renderMarkdown,

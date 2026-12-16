@@ -1,6 +1,6 @@
 // Posse Mobile - Service Worker
 
-const CACHE_NAME = 'posse-v28';
+const CACHE_NAME = 'posse-v29';
 const ASSETS = [
   '/',
   '/index.html',

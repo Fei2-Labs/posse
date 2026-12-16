@@ -182,3 +182,30 @@ test('swipeBackButtonId maps every detail page, including acp-detail-page', () =
   assert.equal(acpHelpers.swipeBackButtonId('main-page'), null);
   assert.match(appJs, /\['detail-page', 'acp-detail-page', 'chat-detail-page'\]\.find/);
 });
+
+// #123 symptom 3: model / context / mode controls in the mobile status bar.
+test('renderConfigControls renders selects (with groups), booleans, and the mode override', () => {
+  const html = acpHelpers.renderConfigControls([
+    { id: 'model', name: 'Model', type: 'select', currentValue: 'opus[1m]', options: [
+      { value: 'opus[1m]', name: 'Opus 1M' },
+      { group: 'g', name: 'Other', options: [{ value: 'haiku', name: 'Haiku <b>' }] },
+    ] },
+    { id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: 'default', options: [
+      { value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' },
+    ] },
+    { id: 'thinking', name: 'Thinking', type: 'boolean', currentValue: true },
+  ], 'plan');
+  assert.match(html, /<select[^>]*data-config-id="model"/);
+  assert.match(html, /<option value="opus\[1m\]" selected>/);
+  assert.match(html, /<optgroup label="Other">/);
+  assert.match(html, /Haiku &lt;b&gt;/);
+  assert.match(html, /<option value="plan" selected>/);
+  assert.match(html, /data-config-id="thinking" data-config-bool="1"/);
+  assert.equal(acpHelpers.renderConfigControls(null), '');
+});
+
+test('mobile wires status bar controls to POST /api/acp/sessions/:id/config', () => {
+  assert.match(appJs, /\/api\/acp\/sessions\/\$\{acpSessionId\}\/config/);
+  assert.match(remoteServerSrc, /app\.post\('\/api\/acp\/sessions\/:id\/config'/);
+  assert.match(remoteServerSrc, /cachedAcpManager\.setConfigOption\(req\.params\.id, configId, value\)/);
+});
