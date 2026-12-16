@@ -1847,6 +1847,7 @@ const acpHelpers = window.PosseAcpHelpers || {
   toolKindEmoji: () => '🔧',
   toolContentPreview: () => '',
   isInternalTaskNotification: () => false,
+  swipeBackButtonId: () => null,
 };
 
 // Check whether a preset command is ACP-eligible, then create an ACP session
@@ -2667,9 +2668,11 @@ if (window.visualViewport) {
   const DIST = 70;        // min horizontal travel
   let sx = 0, sy = 0, tracking = false;
   function backFor(pageId) {
-    if (pageId === 'detail-page') { const b = $('back-btn'); if (b) b.click(); return true; }
-    if (pageId === 'chat-detail-page') { const b = $('chat-back-btn'); if (b) b.click(); return true; }
-    return false;
+    const btnId = acpHelpers.swipeBackButtonId(pageId);
+    if (!btnId) return false;
+    const b = $(btnId);
+    if (b) b.click();
+    return true;
   }
   document.addEventListener('touchstart', (e) => {
     if (e.touches.length !== 1) { tracking = false; return; }
@@ -2683,7 +2686,7 @@ if (window.visualViewport) {
     const t = e.changedTouches[0];
     const dx = t.clientX - sx, dy = t.clientY - sy;
     if (dx > DIST && Math.abs(dx) > Math.abs(dy) * 2) {
-      const page = ['detail-page', 'chat-detail-page'].find(id => $(id) && $(id).classList.contains('active'));
+      const page = ['detail-page', 'acp-detail-page', 'chat-detail-page'].find(id => $(id) && $(id).classList.contains('active'));
       if (page) backFor(page);
     }
   }, { passive: true });

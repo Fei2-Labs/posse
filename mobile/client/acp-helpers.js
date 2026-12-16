@@ -120,7 +120,18 @@
       || text.startsWith('[SYSTEM NOTIFICATION - NOT USER INPUT]');
   }
 
+  // Edge-swipe-back: detail page id -> id of the button that returns to the list (#123).
+  const SWIPE_BACK_BUTTONS = {
+    'detail-page': 'back-btn',
+    'acp-detail-page': 'acp-back-btn',
+    'chat-detail-page': 'chat-back-btn',
+  };
+  function swipeBackButtonId(pageId) {
+    return SWIPE_BACK_BUTTONS[pageId] || null;
+  }
+
   return {
+    swipeBackButtonId,
     escapeHtml,
     renderMarkdown,
     toolStatusLabel,

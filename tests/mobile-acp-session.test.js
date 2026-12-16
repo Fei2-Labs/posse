@@ -173,3 +173,12 @@ test('PTY fallback is preserved for non-ACP presets', () => {
   assert.match(appJs, /msg\.type === 'replay'/);
   assert.match(appJs, /msg\.type === 'output'/);
 });
+
+// #123 symptom 1: edge-swipe-back must cover the ACP detail page.
+test('swipeBackButtonId maps every detail page, including acp-detail-page', () => {
+  assert.equal(acpHelpers.swipeBackButtonId('detail-page'), 'back-btn');
+  assert.equal(acpHelpers.swipeBackButtonId('acp-detail-page'), 'acp-back-btn');
+  assert.equal(acpHelpers.swipeBackButtonId('chat-detail-page'), 'chat-back-btn');
+  assert.equal(acpHelpers.swipeBackButtonId('main-page'), null);
+  assert.match(appJs, /\['detail-page', 'acp-detail-page', 'chat-detail-page'\]\.find/);
+});
