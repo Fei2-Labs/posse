@@ -45,3 +45,36 @@ test('missing folder resolves to itself without error (deleted, moved, unmounted
     assert.equal(await resolveGitProjectRoot(p), p);
   }
 });
+
+const { checkPathPresence, checkPathsPresence } = require('../dist/main/path-presence.js');
+
+test('presence: existing dir present, deleted dir missing', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'posse-130-pres-'));
+  const gone = path.join(root, 'gone');
+  fs.mkdirSync(gone);
+  assert.equal(await checkPathPresence(root), 'present');
+  fs.rmSync(gone, { recursive: true });
+  assert.equal(await checkPathPresence(gone), 'missing');
+  // a file as a path component (ENOTDIR) is also missing
+  fs.writeFileSync(path.join(root, 'f'), 'x');
+  assert.equal(await checkPathPresence(path.join(root, 'f', 'child')), 'missing');
+  fs.rmSync(root, { recursive: true });
+});
+
+test('presence: hung mount times out as unknown, not missing, without blocking', async () => {
+  const hang = () => new Promise(() => {});
+  const t0 = Date.now();
+  assert.equal(await checkPathPresence('/mnt/hung', 50, hang), 'unknown');
+  assert.ok(Date.now() - t0 < 1000);
+});
+
+test('presence: permission/IO errors are unknown, never missing', async () => {
+  const eacces = () => Promise.reject(Object.assign(new Error('x'), { code: 'EACCES' }));
+  assert.equal(await checkPathPresence('/x', 50, eacces), 'unknown');
+});
+
+test('presence map: mixed paths in one call, hung one does not delay the rest past timeout', async () => {
+  const access = (p) => p === '/hung' ? new Promise(() => {}) : p === '/ok' ? Promise.resolve() : Promise.reject(Object.assign(new Error('n'), { code: 'ENOENT' }));
+  const m = await checkPathsPresence(['/ok', '/gone', '/hung', '', '/ok'], 50, access);
+  assert.deepEqual([...m.entries()], [['/ok', 'present'], ['/gone', 'missing'], ['/hung', 'unknown']]);
+});

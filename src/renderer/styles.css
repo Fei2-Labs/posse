@@ -5313,3 +5313,16 @@ details[open] > summary .acp-disclosure-chevron { transform: rotate(90deg); }
   font-weight: 400;
   opacity: 0.6;
 }
+.nav-project-remove {
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 8px;
+  margin-left: 4px;
+  border: 1px solid var(--border-color, #444);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary, #888);
+  font-size: 11px;
+  cursor: pointer;
+}
+.nav-project-remove:hover { color: var(--text-primary); background: var(--bg-secondary, #2a2a2a); }
