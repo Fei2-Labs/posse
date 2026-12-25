@@ -510,11 +510,12 @@ test('CLI blocking ops use a longer socket timeout than non-blocking', () => {
 
 test('all-agent guidance injects ChatGPT CLI instructions + continuation + no-silent-fallback', () => {
   const block = acpClientSource.slice(acpClientSource.indexOf('[ChatGPT delegation (issue #121)]'), acpClientSource.indexOf('function loadAcpSdk'));
-  assert.match(block, /posse chatgpt ask/);
-  assert.match(block, /posse chatgpt doctor/);
+  assert.match(block, /use the `posse chatgpt` CLI — not another model\/API/);
+  assert.match(block, /`ask "<prompt>"`/);
+  assert.match(block, /`doctor`/);
   assert.match(block, /--json/);
   assert.match(block, /--chat <chatId>/);
-  assert.match(block, /Never silently fall back to another model or an API/);
+  assert.match(block, /never silently fall back/);
 });
 
 // ============================================================================
