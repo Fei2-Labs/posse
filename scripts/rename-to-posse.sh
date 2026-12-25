@@ -17,10 +17,10 @@
 
 set -euo pipefail
 
-OLD="/Users/clarezoe/My Apps/DuoCLI"
-NEW="/Users/clarezoe/My Apps/posse"
-OLD_ENC="-Users-clarezoe-My-Apps-DuoCLI"
-NEW_ENC="-Users-clarezoe-My-Apps-posse"
+OLD="$HOME/My Apps/DuoCLI"
+NEW="$HOME/My Apps/posse"
+OLD_ENC="$(printf '%s' "$OLD" | sed 's#[/ ]#-#g')"
+NEW_ENC="$(printf '%s' "$NEW" | sed 's#[/ ]#-#g')"
 CLAUDE_PROJ="$HOME/.claude/projects"
 CLOSED="$HOME/Library/Application Support/posse/closed-sessions.json"
 BACKUP="$HOME/posse-rename-backup-$(date +%Y%m%d-%H%M%S)"

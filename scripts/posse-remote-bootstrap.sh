@@ -2,7 +2,7 @@
 #
 # posse-remote-bootstrap.sh — deploy + start the headless Posse backend on a remote SSH host.
 #
-# Reproduces the manually-verified recipe (Mac mini `mymini`): detect the remote arch,
+# Reproduces the manually-verified recipe (on a Mac mini): detect the remote arch,
 # install a private Node runtime without sudo, rsync a versioned backend bundle, install
 # runtime deps, fix the node-pty spawn-helper exec bit, then start the headless backend
 # DETACHED + idempotent and report its connect URL + token.
