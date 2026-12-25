@@ -8281,7 +8281,7 @@ function openAddRemoteDialog(): Promise<void> {
       <div class="preset-form">
         <div class="preset-form-field">
           <label>Label</label>
-          <input type="text" id="remote-label-input" placeholder="e.g. mymini" />
+          <input type="text" id="remote-label-input" placeholder="e.g. my-mac" />
         </div>
         <div class="preset-form-field">
           <label>Base URL</label>
