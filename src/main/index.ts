@@ -18,6 +18,7 @@ import {
 } from './git-project-root';
 import { checkPathsPresence } from './path-presence';
 import { loadOrCreatePtyDaemonConfig } from './pty-daemon-config';
+import { LazyPtyBackend, loadPtyDaemonPolicy, savePtyDaemonPolicy } from './lazy-pty-backend';
 import { loadSubscriptionToken, saveSubscriptionToken, clearSubscriptionToken, subscriptionTokenStatus } from './subscription-token';
 import { AIConfigManager } from './ai-config';
 import { startRemoteServer, setAppVersionProvider, pushRawDataToRemote, sendRemotePush, addRemoteRecentCwd, getTailscaleInfo, type RemoteConnectionStatus } from './remote-server';
@@ -748,6 +749,12 @@ function saveDesktopAlertsPolicy(enabled: boolean): void {
   } catch { /* ignore */ }
 }
 
+// #125: "Start PTY daemon on launch" policy. Default ON; when OFF the local daemon is
+// started lazily (first raw PTY session) instead of at app startup. Takes effect on next launch.
+function getPtyDaemonPolicyPath(): string {
+  return path.join(app.getPath('userData'), 'pty-daemon-policy.json');
+}
+
 // ACP mode policy: when false, ACP-eligible agents open as raw PTY terminals on desktop.
 // Mobile always uses ACP for eligible agents regardless of this setting.
 // Mirrors the desktop-alerts-policy.json pattern. Missing/malformed file defaults to true.
@@ -1257,7 +1264,9 @@ function updateTray(): void {
     ...(trayState.publicUrl ? [{ label: `Public: ${trayState.publicUrl}`, enabled: false }] : []),
     { type: 'separator' },
     { label: 'Open Posse', click: showMainWindow },
-    { label: 'Open Terminal Client', click: () => { shell.openExternal(getTerminalClientUrl()); } },
+    ...(loadPtyDaemonPolicy(getPtyDaemonPolicyPath()).startOnLaunch
+      ? [{ label: 'Open Terminal Client', click: () => { shell.openExternal(getTerminalClientUrl()); } }]
+      : []),
     { label: 'Copy Remote URL', enabled: Boolean(url), click: copyRemoteUrl },
     { label: 'Open Remote URL', enabled: Boolean(url), click: () => { if (url) shell.openExternal(url); } },
     { type: 'separator' },
@@ -1586,7 +1595,12 @@ function buildConnectionEvents(connId: string): import('./pty-backend').PtyBacke
 }
 
 async function setupPtyManager(): Promise<void> {
-  const localBackend = await PtyDaemonClient.connect(buildConnectionEvents(LOCAL_CONNECTION_ID));
+  // #125: when "Start PTY daemon on launch" is off, defer spawning/connecting the daemon
+  // until a raw PTY session is actually created (ACP-only users never start it).
+  const connectLocal = () => PtyDaemonClient.connect(buildConnectionEvents(LOCAL_CONNECTION_ID));
+  const localBackend = loadPtyDaemonPolicy(getPtyDaemonPolicyPath()).startOnLaunch
+    ? await connectLocal()
+    : new LazyPtyBackend(connectLocal);
 
   // Register the local connection and make it active. Remote connections are added on
   // demand by addRemoteConnection() (the connections:add IPC).
@@ -4497,6 +4511,18 @@ function registerIPC(): void {
 
   // #124: local desktop notification/sound policy. Defaults enabled and takes effect
   // immediately. It never gates remote push/iMessage or the macOS Dock attention dot.
+  // #125: "Start PTY daemon on launch". Persisted only; applies on next app launch.
+  ipcMain.handle('pty-daemon:get-start-on-launch', (): boolean => {
+    return loadPtyDaemonPolicy(getPtyDaemonPolicyPath()).startOnLaunch;
+  });
+
+  ipcMain.handle('pty-daemon:set-start-on-launch', (_event, enabled: boolean): boolean => {
+    if (typeof enabled !== 'boolean') return false;
+    if (!savePtyDaemonPolicy(getPtyDaemonPolicyPath(), enabled)) return false;
+    updateTray();
+    return true;
+  });
+
   ipcMain.handle('desktop-alerts:get-enabled', (): boolean => {
     return loadDesktopAlertsPolicy().desktopAlertsEnabled;
   });

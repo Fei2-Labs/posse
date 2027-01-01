@@ -273,6 +273,8 @@ contextBridge.exposeInMainWorld('posse', {
   browserBridgeGetEnabled: () => ipcRenderer.invoke('browser-bridge:get-enabled') as Promise<boolean>,
   browserBridgeSetEnabled: (enabled: boolean) => ipcRenderer.invoke('browser-bridge:set-enabled', enabled) as Promise<boolean>,
   // #124: local Electron notification + OS-managed sound policy.
+  ptyDaemonGetStartOnLaunch: () => ipcRenderer.invoke('pty-daemon:get-start-on-launch') as Promise<boolean>,
+  ptyDaemonSetStartOnLaunch: (enabled: boolean) => ipcRenderer.invoke('pty-daemon:set-start-on-launch', enabled) as Promise<boolean>,
   desktopAlertsGetEnabled: () => ipcRenderer.invoke('desktop-alerts:get-enabled') as Promise<boolean>,
   desktopAlertsSetEnabled: (enabled: boolean) => ipcRenderer.invoke('desktop-alerts:set-enabled', enabled) as Promise<boolean>,
   // ACP mode policy: when false, ACP-eligible agents open as raw PTY on desktop.
