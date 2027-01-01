@@ -4,7 +4,14 @@ import { AcpSessionView, type AcpSessionInfo } from './acp-session-view';
 import type { ContentBlock, PermissionOption, SessionConfigOption, SessionUpdate } from '@agentclientprotocol/sdk';
 import { createFilePreview, isPreviewableExt, type FilePreview } from './file-preview';
 import { getAgentLogo } from './agent-logos';
-import { cleanupStaleProjectPersistence, normalizeProjectsListPayload } from './project-persistence';
+import {
+  cleanupStaleProjectPersistence,
+  coalesceSavedProjects,
+  normalizeProjectRename,
+  normalizeProjectsListPayload,
+  projectFolderName,
+  repairAliasDerivedProjectName,
+} from './project-persistence';
 import { projectLabelSuffixes } from './project-labels';
 import { BareOscColorResponseFilter } from './terminal-output-filter';
 import { resolveActiveLiveSessionId } from './session-selection';
@@ -954,24 +961,21 @@ async function refreshProjectsData(): Promise<void> {
     }
 
     // Fold saved worktree entries into their canonical project while retaining
-    // user metadata. This also removes stale top-level worktree rows.
-    const coalesced = new Map<string, ProjectEntry>();
-    for (const saved of projects) {
-      const savedKey = normalizeCwd(saved.path);
+    // user metadata. This also removes stale top-level worktree rows. An alias
+    // record's `name` is never carried over (#131): it used to overwrite the
+    // project label with a worktree's generated folder name.
+    const resolveSaved = (savedPath: string) => {
+      const savedKey = normalizeCwd(savedPath);
       const canonicalKey = projectCanonicalAliases.get(savedKey) || savedKey;
-      const backend = backendProjects.get(canonicalKey);
-      const canonicalPath = backend?.path || saved.path;
-      const existing = coalesced.get(canonicalKey);
-      if (!existing) {
-        coalesced.set(canonicalKey, { ...saved, path: canonicalPath });
-      } else {
-        existing.pinned = existing.pinned || saved.pinned;
-        existing.addedAt = Math.min(existing.addedAt, saved.addedAt);
-        // Prefer an explicit name already attached to the canonical record;
-        // otherwise retain a useful name from a stale alias record.
-        if (saved.name && (savedKey === canonicalKey || !existing.name)) existing.name = saved.name;
-      }
+      return { savedKey, canonicalKey, canonicalPath: backendProjects.get(canonicalKey)?.path || savedPath };
+    };
+    const aliasPathsByCanonical = new Map<string, string[]>();
+    for (const saved of projects) {
+      const { savedKey, canonicalKey } = resolveSaved(saved.path);
       if (savedKey !== canonicalKey) {
+        const list = aliasPathsByCanonical.get(canonicalKey) || [];
+        list.push(saved.path);
+        aliasPathsByCanonical.set(canonicalKey, list);
         if (expandedProjects.delete(savedKey)) expandedProjects.add(canonicalKey);
         if (searchCollapsedProjects.delete(savedKey)) searchCollapsedProjects.add(canonicalKey);
         if (showArchivedProjects.delete(savedKey)) showArchivedProjects.add(canonicalKey);
@@ -985,7 +989,14 @@ async function refreshProjectsData(): Promise<void> {
       // Keep selectedProjectPath at the actual checkout cwd. Canonical comparisons
       // still highlight the grouped row without rerooting file operations.
     }
-    projects = Array.from(coalesced.values());
+    projects = coalesceSavedProjects(projects, resolveSaved);
+    // Repair labels previously copied from a worktree alias (logged, with the prior value).
+    for (const entry of projects) {
+      const key = normalizeCwd(entry.path);
+      const aliases = [...(backendProjects.get(key)?.aliases || []), ...(aliasPathsByCanonical.get(key) || [])];
+      const cleared = repairAliasDerivedProjectName(entry, aliases);
+      if (cleared !== undefined) console.warn(`[projects] cleared alias-derived name "${cleared}" from ${entry.path}`);
+    }
     saveExpandState();
     try {
       localStorage.setItem(SHOW_ARCHIVED_KEY, JSON.stringify([...showArchivedProjects]));
@@ -1085,7 +1096,7 @@ function renameProject(projPath: string): void {
   const rows = document.querySelectorAll('.nav-project-row');
   for (const row of rows) {
     const nameSpan = row.querySelector('.nav-project-name') as HTMLElement | null;
-    if (!nameSpan || nameSpan.title !== p.path) continue;
+    if (!nameSpan || nameSpan.dataset.projectPath !== p.path) continue;
     const input = document.createElement('input');
     input.type = 'text';
     input.value = p.name || cwdShortName(p.path);
@@ -1097,8 +1108,7 @@ function renameProject(projPath: string): void {
     input.addEventListener('click', (e) => e.stopPropagation());
     input.addEventListener('mousedown', (e) => e.stopPropagation());
     const commit = () => {
-      const trimmed = input.value.trim();
-      p.name = trimmed || undefined;
+      p.name = normalizeProjectRename(input.value, p.path);
       saveProjects();
       renderSessionList();
     };
@@ -1109,6 +1119,15 @@ function renameProject(projPath: string): void {
     input.addEventListener('blur', commit);
     break;
   }
+}
+
+// Explicit user action: drop the custom label so the row shows the folder basename again.
+function resetProjectName(projPath: string): void {
+  const p = findProject(projPath);
+  if (!p || !p.name) return;
+  p.name = undefined;
+  saveProjects();
+  renderSessionList();
 }
 
 // Parent-segment suffix for projects sharing a basename. Memoized per `projects` array state.
@@ -1225,6 +1244,8 @@ function projectMatchesSearch(p: ProjectEntry): boolean {
   const q = projectSearchQuery;
   if (!q) return true;
   if (projectDisplayName(p).toLowerCase().includes(q)) return true;
+  // A custom name must not hide the folder: also match the path basename (#131).
+  if (projectFolderName(p.path).toLowerCase().includes(q)) return true;
   const groups = collectProjectSessions(p.path);
   for (const [family, g] of groups) {
     if (!agentFamilyMatchesTab(family, activeAgentTab)) continue;
@@ -4698,7 +4719,10 @@ function renderProjectEntry(p: ProjectEntry, activeId: string | null): void {
   const nameSpan = document.createElement('span');
   nameSpan.className = 'nav-project-name';
   nameSpan.textContent = projectDisplayName(p);
-  nameSpan.title = missing ? `Folder not found: ${p.path} (deleted, moved or drive not mounted)` : p.path;
+  nameSpan.dataset.projectPath = p.path;
+  nameSpan.title = missing
+    ? `Folder not found: ${p.path} (deleted, moved or drive not mounted)`
+    : (p.name ? `Folder: ${projectFolderName(p.path)} — ${p.path}` : p.path);
   // Same-name projects: show the distinguishing parent folder(s) after the name.
   const suffix = p.name ? '' : projectLabelSuffix(p);
   if (suffix) {
@@ -5463,6 +5487,7 @@ function showProjectMenu(e: MouseEvent, p: ProjectEntry): void {
     { label: 'New conversation', action: () => showAgentPicker(e, p.path) },
     { label: p.pinned ? 'Unpin' : 'Pin', action: () => togglePinProject(p.path) },
     { label: 'Rename', action: () => renameProject(p.path) },
+    ...(p.name ? [{ label: 'Reset to folder name', action: () => resetProjectName(p.path) }] : []),
     { label: 'Remap to a moved/renamed folder…', action: () => void remapProjectPath(p.path) },
     { label: archivedOn ? '✓ Show Archived' : 'Show Archived', action: () => setShowArchived(p.path, !archivedOn) },
     { label: 'Reveal in Finder', action: () => window.posse.openFolder(p.path) },
