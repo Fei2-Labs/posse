@@ -196,6 +196,8 @@ declare global {
       aiTestConfig: (config: { apiFormat: string; baseUrl: string; apiKey: string; model: string }) => Promise<{ ok: boolean; error?: string; response?: string }>;
       aiGetCurrentConfig: () => Promise<{ apiFormat: string; baseUrl: string; apiKey: string; model: string; providerId: string | null } | null>;
       // #124: local Electron notification + OS-managed sound preference.
+      ptyDaemonGetStartOnLaunch: () => Promise<boolean>;
+      ptyDaemonSetStartOnLaunch: (enabled: boolean) => Promise<boolean>;
       desktopAlertsGetEnabled: () => Promise<boolean>;
       desktopAlertsSetEnabled: (enabled: boolean) => Promise<boolean>;
       acpModeGet: () => Promise<boolean>;
@@ -7199,6 +7201,16 @@ function closeNewSessionDialog(): void {
   themeSelect.classList.remove('open');
 }
 
+// #125: when "Start PTY daemon on launch" is off, hide the daemon-only toolbar entries
+// (standalone terminal link + restart daemon button). Default ON if the read fails.
+function applyPtyDaemonUiVisibility(startOnLaunch: boolean): void {
+  toolbarTerminalClientBtn.style.display = startOnLaunch ? '' : 'none';
+  if (toolbarRestartDaemonBtn) toolbarRestartDaemonBtn.style.display = startOnLaunch ? '' : 'none';
+}
+void window.posse.ptyDaemonGetStartOnLaunch?.()
+  .then((startOnLaunch) => applyPtyDaemonUiVisibility(startOnLaunch !== false))
+  .catch(() => { /* keep default (visible) */ });
+
 toolbarTerminalClientBtn.addEventListener('click', async () => {
   const url = await window.posse.getTerminalClientUrl();
   await window.posse.openUrl(url);
@@ -8594,6 +8606,10 @@ async function openSettingsDialog(): Promise<void> {
   let desktopAlertsEnabled = true;
   try { desktopAlertsEnabled = await window.posse.desktopAlertsGetEnabled(); }
   catch { /* Settings remains usable even if the policy read fails. */ }
+  // #125: PTY daemon launch policy (main-persisted). Default ON.
+  let ptyDaemonStartOnLaunch = true;
+  try { ptyDaemonStartOnLaunch = await window.posse.ptyDaemonGetStartOnLaunch(); }
+  catch { /* Settings remains usable even if the policy read fails. */ }
   // ACP mode policy (server-side persisted). Default ON.
   let acpModeEnabled = true;
   try { acpModeEnabled = await window.posse.acpModeGet(); }
@@ -8621,6 +8637,20 @@ async function openSettingsDialog(): Promise<void> {
       </button>
     </header>
     <div class="settings-dialog__body">
+      <section class="settings-section" aria-labelledby="settings-general-title">
+        <div class="settings-section__heading">
+          <h3 id="settings-general-title">General</h3>
+          <p>Background services started with Posse.</p>
+        </div>
+        <label class="settings-toggle">
+          <span class="settings-toggle__copy">
+            <span class="settings-toggle__title">Start PTY daemon on launch</span>
+            <span class="settings-toggle__description">Runs the background terminal daemon at startup. Turn off if you only use ACP sessions; it then starts on demand when you open a raw terminal. Applies on next launch.</span>
+          </span>
+          <input type="checkbox" data-setting="pty-daemon-start" ${ptyDaemonStartOnLaunch ? 'checked' : ''}>
+          <span class="settings-toggle__control" aria-hidden="true"></span>
+        </label>
+      </section>
       <section class="settings-section" aria-labelledby="settings-conversation-title">
         <div class="settings-section__heading">
           <h3 id="settings-conversation-title">Conversation</h3>
@@ -8681,6 +8711,7 @@ async function openSettingsDialog(): Promise<void> {
   const toolInput = dialog.querySelector<HTMLInputElement>('[data-setting="tools"]');
   const useAcpInput = dialog.querySelector<HTMLInputElement>('[data-setting="use-acp"]');
   const desktopAlertsInput = dialog.querySelector<HTMLInputElement>('[data-setting="desktop-alerts"]');
+  const ptyDaemonStartInput = dialog.querySelector<HTMLInputElement>('[data-setting="pty-daemon-start"]');
 
   const cleanup = (): void => {
     overlay.remove();
@@ -8711,6 +8742,12 @@ async function openSettingsDialog(): Promise<void> {
     } else {
       useAcpInput.checked = !requested;
     }
+  });
+  ptyDaemonStartInput?.addEventListener('change', async () => {
+    const requested = ptyDaemonStartInput.checked;
+    const saved = await window.posse.ptyDaemonSetStartOnLaunch(requested);
+    if (saved) applyPtyDaemonUiVisibility(requested);
+    else ptyDaemonStartInput.checked = !requested;
   });
   desktopAlertsInput?.addEventListener('change', async () => {
     const requested = desktopAlertsInput.checked;
