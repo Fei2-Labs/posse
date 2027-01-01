@@ -168,6 +168,7 @@ declare global {
       projectRemapsList: () => Promise<Record<string, string>>;
       projectRemapRemove: (oldPath: string) => Promise<{ ok: boolean; error?: string }>;
       remoteAddRecentCwd: (cwd: string) => Promise<boolean>;
+      remoteSetTrackedProjects: (paths: string[]) => Promise<boolean>;
       verifyResumable: (agent: string, cwd: string, sessionId: string) => Promise<{ exists: boolean }>;
       onPtyData: (cb: (id: string, data: string) => void) => void;
       onTitleUpdate: (cb: (id: string, title: string) => void) => void;
@@ -1036,6 +1037,15 @@ function loadProjects(): ProjectEntry[] {
 
 function saveProjects(): void {
   localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projects));
+  syncTrackedProjectsToRemote();
+}
+
+// Mirror the full tracked project list to the mobile remote service so its
+// new-session picker is not limited to the short recent-cwd history.
+function syncTrackedProjectsToRemote(): void {
+  try {
+    window.posse.remoteSetTrackedProjects(projects.map(p => p.path)).catch(() => { /* ignore */ });
+  } catch { /* ignore */ }
 }
 
 function findProject(path: string): ProjectEntry | undefined {
@@ -3261,6 +3271,7 @@ if (savedCwd) {
   cwdInput.value = savedCwd;
 }
 syncRecentCwdsToRemote();
+syncTrackedProjectsToRemote();
 // Initialize the preset select (including custom presets), then restore the last selection
 renderPresetSelect();
 if (lastPreset) {

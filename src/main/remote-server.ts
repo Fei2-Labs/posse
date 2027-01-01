@@ -17,6 +17,7 @@ import sharp from 'sharp';
 import { getDisplayName } from './pty-manager';
 import { PtyBackend, PtySessionSnapshot } from './pty-backend';
 import { resolveGitProjectRoots } from './git-project-root';
+import { MAX_RECENT_CWDS, mergeProjectPickerCwds, normalizeCwd, normalizeTrackedProjects } from './recent-cwds';
 import {
   AcpManager,
   isAcpEligible,
@@ -365,6 +366,7 @@ interface RemoteConfig {
   vapidPrivate: string;
   pushSubscriptions: webpush.PushSubscription[];
   recentCwds: string[];
+  trackedProjects: string[]; // desktop sidebar project folders, for the mobile new-session picker
   customPresets: CustomPreset[];
   tailscaleServe?: boolean; // 是否自动配置 tailscale serve，默认 ON（仅当显式设为 false 时关闭）
 }
@@ -384,7 +386,8 @@ function loadOrCreateConfig(): RemoteConfig {
         vapidPublic: raw.vapidPublic || fallbackKeys.publicKey,
         vapidPrivate: raw.vapidPrivate || fallbackKeys.privateKey,
         pushSubscriptions: Array.isArray(raw.pushSubscriptions) ? raw.pushSubscriptions : [],
-        recentCwds: Array.isArray(raw.recentCwds) ? raw.recentCwds.filter(Boolean).slice(0, 20) : [],
+        recentCwds: Array.isArray(raw.recentCwds) ? raw.recentCwds.filter(Boolean).slice(0, MAX_RECENT_CWDS) : [],
+        trackedProjects: normalizeTrackedProjects(raw.trackedProjects),
         customPresets: Array.isArray(raw.customPresets) ? raw.customPresets : [],
         tailscaleServe: raw.tailscaleServe,
       };
@@ -397,19 +400,17 @@ function loadOrCreateConfig(): RemoteConfig {
     vapidPrivate: vapidKeys.privateKey,
     pushSubscriptions: [],
     recentCwds: [],
+    trackedProjects: [],
     customPresets: [],
   };
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
   return config;
 }
 
-const MAX_RECENT_CWDS = 20;
-
-function normalizeCwd(cwd: string): string {
-  let p = (cwd || '').trim().replace(/\\/g, '/');
-  if (/^[A-Z]:/.test(p)) p = p[0].toLowerCase() + p.slice(1);
-  return p.replace(/\/+$/, '');
-}
+// Config object used by the running server. Desktop sync calls must update this
+// instance (not a fresh copy from disk), otherwise the live endpoint never sees
+// the synced folders and a later server-side save overwrites them.
+let activeConfig: RemoteConfig | null = null;
 
 function addRecentCwdInConfig(config: RemoteConfig, cwd: string): void {
   const normalized = normalizeCwd(cwd);
@@ -441,6 +442,7 @@ export function startRemoteServer(
   cachedAcpManager = acpManager ?? null;
 
   const config = loadOrCreateConfig();
+  activeConfig = config;
   const LOCAL_IP = getLocalIP();
 
   console.log('[RemoteServer] Starting server, IP:', LOCAL_IP, 'PORT:', PORT);
@@ -904,14 +906,12 @@ export function startRemoteServer(
 
   // Recent working directories (desktop-synced + running-session cwds, deduplicated and merged)
   app.get('/api/recent-cwds', (_req, res) => {
-    const fromSessions = ptyManager.getAllSessions().map(s => normalizeCwd(s.cwd)).filter(Boolean);
-    const merged = [...fromSessions, ...config.recentCwds];
-    const uniq: string[] = [];
-    for (const p of merged) {
-      if (p && !uniq.includes(p)) uniq.push(p);
-      if (uniq.length >= MAX_RECENT_CWDS) break;
-    }
-    res.json({ items: uniq });
+    const items = mergeProjectPickerCwds({
+      sessionCwds: ptyManager.getAllSessions().map(s => s.cwd),
+      recentCwds: config.recentCwds,
+      trackedProjects: config.trackedProjects,
+    });
+    res.json({ items });
   });
 
   // Resumable native sessions (Claude + Codex) for a given cwd
@@ -1608,10 +1608,19 @@ export function sendRemotePush(title: string, body: string, sessionId: string): 
 export function addRemoteRecentCwd(cwd: string): void {
   const normalized = normalizeCwd(cwd);
   if (!normalized) return;
-  const config = loadOrCreateConfig();
+  const config = activeConfig ?? loadOrCreateConfig();
   const prev = config.recentCwds.join('\n');
   addRecentCwdInConfig(config, normalized);
   if (config.recentCwds.join('\n') !== prev) {
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
   }
+}
+
+/** Sync the desktop sidebar's tracked project folders (full list) for the mobile new-session dropdown */
+export function setRemoteTrackedProjects(paths: unknown): void {
+  const next = normalizeTrackedProjects(paths);
+  const config = activeConfig ?? loadOrCreateConfig();
+  if (config.trackedProjects.join('\n') === next.join('\n')) return;
+  config.trackedProjects = next;
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
 }

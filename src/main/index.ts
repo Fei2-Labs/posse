@@ -20,7 +20,7 @@ import { checkPathsPresence } from './path-presence';
 import { loadOrCreatePtyDaemonConfig } from './pty-daemon-config';
 import { loadSubscriptionToken, saveSubscriptionToken, clearSubscriptionToken, subscriptionTokenStatus } from './subscription-token';
 import { AIConfigManager } from './ai-config';
-import { startRemoteServer, setAppVersionProvider, pushRawDataToRemote, sendRemotePush, addRemoteRecentCwd, getTailscaleInfo, type RemoteConnectionStatus } from './remote-server';
+import { startRemoteServer, setAppVersionProvider, pushRawDataToRemote, sendRemotePush, addRemoteRecentCwd, setRemoteTrackedProjects, getTailscaleInfo, type RemoteConnectionStatus } from './remote-server';
 import { CloudflaredManager } from './cloudflared-manager';
 import {
   installProjectPreviewProtocol,
@@ -4019,6 +4019,11 @@ function registerIPC(): void {
 
   ipcMain.handle('remote:add-recent-cwd', (_e, cwd: string) => {
     try { addRemoteRecentCwd(cwd); } catch { /* ignore */ }
+    return true;
+  });
+
+  ipcMain.handle('remote:set-tracked-projects', (_e, paths: unknown) => {
+    try { setRemoteTrackedProjects(paths); } catch { /* ignore */ }
     return true;
   });
 
