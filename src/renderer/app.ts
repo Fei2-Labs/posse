@@ -1459,7 +1459,7 @@ const BUILTIN_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'codex -c sandbox_mode="danger-full-access" -c approval="never" -c network="enabled"', label: 'Codex (auto)' },
   { value: 'copilot --allow-all --autopilot', label: 'Copilot (auto)' },
   { value: 'devin --permission-mode dangerous', label: 'Devin (auto)' },
-  { value: 'opencode', label: 'OpenCode' },
+  { value: 'opencode --auto', label: 'OpenCode (auto)' },
   { value: 'kiro-cli chat --trust-all-tools', label: 'Kiro (auto)' },
 ];
 

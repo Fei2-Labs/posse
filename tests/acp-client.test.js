@@ -41,6 +41,7 @@ const {
   AcpReplayBuffer,
   AcpManager,
   getAcpCommand,
+  canonicalAcpPresetCommand,
   isAcpEligible,
   preferredFullAccessConfig,
   preferredContextWindowConfig,
@@ -75,6 +76,7 @@ test('routes exact built-in presets to ACP', () => {
     'copilot --allow-all --autopilot',
     'copilot',
     'kiro-cli chat --trust-all-tools',
+    'opencode --auto',
     'opencode',
     'codex',
   ];
@@ -122,6 +124,21 @@ test('maps built-in presets to the verified ACP adapter commands', () => {
     cmd: 'copilot',
     args: ['--acp'],
   });
+  assert.deepEqual(getAcpCommand('opencode --auto'), {
+    cmd: 'opencode',
+    args: ['acp'],
+  });
+});
+
+test('OpenCode built-in preset uses --auto with an (auto) label everywhere', () => {
+  const root = path.join(__dirname, '..');
+  const appSource = fs.readFileSync(path.join(root, 'src/renderer/app.ts'), 'utf8');
+  assert.match(appSource, /\{ value: 'opencode --auto', label: 'OpenCode \(auto\)' \}/);
+  assert.doesNotMatch(appSource, /\{ value: 'opencode', label: 'OpenCode' \}/);
+  const ptySource = fs.readFileSync(path.join(root, 'src/main/pty-manager.ts'), 'utf8');
+  assert.match(ptySource, /'opencode --auto': 'OpenCode \(auto\)'/);
+  assert.equal(canonicalAcpPresetCommand('opencode --auto'), 'opencode --auto');
+  assert.equal(canonicalAcpPresetCommand('OpenCode --auto'), 'opencode --auto');
 });
 
 test('selects each adapter\'s highest supported access mode', () => {
