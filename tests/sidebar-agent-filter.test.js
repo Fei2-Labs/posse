@@ -82,3 +82,32 @@ test('Pinned, Active Sessions, Recent, and Projects share the same agent predica
   assert.match(recentCollector, /agentFamilyMatchesTab\(family, activeAgentTab\)/);
   assert.match(source, /projectVisibleForAgent\(getProjectSessions\(p\.path\), activeAgentTab\)/);
 });
+
+test('every app start defaults to All Agents and the filter is not persisted (#118)', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src/renderer/app.ts'), 'utf8');
+  const setter = source.match(/function setActiveAgentTab\([\s\S]*?\n\}/)?.[0] || '';
+
+  assert.match(source, /let activeAgentTab = 'all';/);
+  assert.doesNotMatch(source, /AGENT_TAB_STORAGE_KEY/);
+  assert.doesNotMatch(source, /localStorage\.(?:getItem|setItem)\([^)]*agent_tab/i);
+  assert.match(setter, /activeAgentTab = tab;/);
+  assert.doesNotMatch(setter, /localStorage/);
+});
+
+test('startup session restore leaves the agent filter on All (#118)', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src/renderer/app.ts'), 'utf8');
+  const startupRestore = source.match(/async function restoreStartupSessions\([\s\S]*?\n\}/)?.[0] || '';
+  const daemonRestore = source.match(/async function restoreDaemonSessions\([\s\S]*?\n\}/)?.[0] || '';
+  const acpStartupRestore = source.match(/async function restoreActiveAcpSessions\([\s\S]*?\n\}/)?.[0] || '';
+  const resumeViaAcp = source.match(/async function tryResumeViaAcp\([\s\S]*?\n\}/)?.[0] || '';
+
+  assert.doesNotMatch(startupRestore, /setActiveAgentTab/);
+  assert.doesNotMatch(daemonRestore, /setActiveAgentTab/);
+  assert.doesNotMatch(acpStartupRestore, /setActiveAgentTab/);
+  // Startup restore passes `restore` into tryResumeViaAcp; only explicit user resumes switch tabs.
+  assert.match(acpStartupRestore, /tryResumeViaAcp\([\s\S]*?\{\s*activate:/);
+  assert.match(
+    resumeViaAcp,
+    /if \(!restore && resumedFamily && resumedFamily !== 'Terminal' && resumedFamily !== activeAgentTab\) \{\s*setActiveAgentTab\(resumedFamily\);/,
+  );
+});
