@@ -675,11 +675,11 @@ const AGENT_ID_LABEL: Record<ProjectsAgentId, string> = {
 // sessions 3 levels deep and mixed agents in one long list). Instead a tab strip
 // at the top of the sidebar scopes the whole list to one agent (or All), so the
 // list stays short and one agent's work never mixes with another's.
-const AGENT_TAB_STORAGE_KEY = 'posse_agent_tab';
+// Every app start defaults to All Agents (#118: the filter is session-only, not persisted,
+// so a restart never hides sessions behind a leftover single-agent filter).
 let activeAgentTab = 'all';
 function setActiveAgentTab(tab: string): void {
   activeAgentTab = tab;
-  try { localStorage.setItem(AGENT_TAB_STORAGE_KEY, tab); } catch { /* ignore */ }
 }
 
 // Stable, known-first ordering for the tab strip.
@@ -5977,10 +5977,14 @@ async function tryResumeViaAcp(
     persistActiveAcpSession(acpId);
   }
 
-  // Update sidebar. #90: same rule as the load path above — resuming an existing session
-  // must not reset the agent filter; follow the session's family instead.
+  // Update sidebar. #90: a user-initiated resume follows the session's family instead of
+  // resetting to All. Startup restore (restoreActiveAcpSessions passes `restore`) must keep
+  // the startup default All Agents (#118), otherwise a restored foreground session would
+  // hide every other agent's sessions on launch.
   const resumedFamily = agentFamilyFromDisplayName(sessionDisplayNames.get(acpId) || '');
-  if (resumedFamily && resumedFamily !== 'Terminal' && resumedFamily !== activeAgentTab) setActiveAgentTab(resumedFamily);
+  if (!restore && resumedFamily && resumedFamily !== 'Terminal' && resumedFamily !== activeAgentTab) {
+    setActiveAgentTab(resumedFamily);
+  }
   if (cwd) { selectedProjectPath = cwd; setProjectExpanded(canonicalProjectKey(cwd), true); }
 
   updateEmptyState();
