@@ -366,6 +366,8 @@ const ACP_BUILTIN_PRESETS = new Set([
   // Posse strips `--resume <id>` before calling session/load.
   'copilot',
   'kiro-cli chat --trust-all-tools',
+  'opencode --auto',
+  // Bare `opencode` stays eligible for presets saved before the --auto default.
   'opencode',
   // Codex history emits `codex resume <id>`; stripping the resume clause leaves this.
   'codex',

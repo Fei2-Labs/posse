@@ -55,6 +55,7 @@ const PRESET_DISPLAY_NAMES: Record<string, string> = {
   'codex -c sandbox_mode="danger-full-access" -c approval="never" -c network="enabled"': 'Codex (auto)',
   'copilot --allow-all --autopilot': 'Copilot (auto)',
   'devin --permission-mode dangerous': 'Devin (auto)',
+  'opencode --auto': 'OpenCode (auto)',
   'opencode': 'OpenCode',
   'kiro-cli chat --trust-all-tools': 'Kiro (auto)',
 };
