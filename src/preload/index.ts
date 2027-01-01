@@ -189,6 +189,8 @@ contextBridge.exposeInMainWorld('posse', {
     ipcRenderer.invoke('session:verify-resumable', agent, cwd, sessionId),
   // Sync recent directories to the mobile remote service
   remoteAddRecentCwd: (cwd: string) => ipcRenderer.invoke('remote:add-recent-cwd', cwd),
+  // Sync the sidebar's tracked project folders to the mobile remote service
+  remoteSetTrackedProjects: (paths: string[]) => ipcRenderer.invoke('remote:set-tracked-projects', paths),
 
   // ========== Session archive / delete (sidebar management) ==========
   // Archive: Posse-internal soft-hide, reversible, does NOT touch agent data.
