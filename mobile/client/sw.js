@@ -1,12 +1,13 @@
 // Posse Mobile - Service Worker
 
-const CACHE_NAME = 'posse-v29';
+const CACHE_NAME = 'posse-v31';
 const ASSETS = [
   '/',
   '/index.html',
   '/style.css',
   '/app.js',
   '/session-list-helpers.js',
+  '/host-list-helpers.js',
   '/acp-helpers.js',
   '/manifest.json',
   '/icon-192.svg',

@@ -7,6 +7,7 @@ Posse is a desktop app that runs your AI coding CLIs — Claude Code, Codex, Git
 ## Features
 
 - 📱 **Mobile mirror** – A phone PWA mirrors every live terminal in real time over your LAN. Scan the in-app QR code to pair, then read output and type back from anywhere in the house. Install it to the home screen for a full-screen, app-like experience.
+- 🖥️ **Multi-host mobile** – Save several Posse backends on the phone, each with its own label, base URL, and token. The session list shows every saved host together with host badges; tap a session to operate that machine, or use the header host switcher to change the active host for terminals, ACP, and chat. Existing single-host logins migrate automatically.
 - 🌐 **Remote access tunnel** – Built-in Cloudflare tunnel (`cloudflared`) exposes the mobile UI on a public URL when you're off the LAN, with a per-session access token.
 - 🔔 **Push, iMessage & desktop alerts** – When a session sits waiting for input, Posse sends a web-push notification to the paired phone, can text you over iMessage/SMS (`POSSE_IMESSAGE_TO`), and posts a native desktop notification with an OS-controlled sound. **Settings → Notifications → Desktop alerts** controls only this local notification and sound (on by default); phone push and iMessage keep working when it is off. A macOS Dock red dot remains until you open the attention-needed session. Desktop alerts are suppressed only while a focused Posse window is already showing the affected session, so background sessions still get your attention. ACP agents trigger the same desktop alert on structured `requestPermission` (decision needed) and `end_turn` (task completed) edges — never from assistant prose or tool-call completion.
 - 🧵 **Background PTY daemon** – Terminal processes live in a long-running daemon, so they keep running when the desktop window closes or restarts for an update.
@@ -30,6 +31,7 @@ This builds the main / preload / renderer / terminal-client bundles and launches
 1. Make sure the phone is on the same Wi-Fi as the desktop.
 2. Open the **Mobile** panel in the app and scan the QR code (or visit `http://<desktop-lan-ip>:9800`).
 3. To reach it from outside the LAN, enable the Cloudflare tunnel and use the public URL it prints.
+4. To use more than one machine, tap the host name in the mobile header, choose **＋ 添加主机**, and enter that backend's label, URL, and token. Each backend keeps its own token; the header switcher changes the active host without logging out.
 
 ### Ports
 

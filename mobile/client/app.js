@@ -1,21 +1,86 @@
 // Posse Mobile PWA - 客户端逻辑 (xterm.js + WebSocket)
 
-const API = location.origin;
+const hostListHelpers = globalThis.PosseHostListHelpers;
 
 // 从 URL 参数读取 token（支持带 token 直接访问）
 const urlParams = new URLSearchParams(location.search);
 const urlToken = urlParams.get('token');
 if (urlToken) {
-  localStorage.setItem('duocli_token', urlToken);
   // 清除 URL 参数，避免暴露 token
   history.replaceState({}, '', location.pathname);
 }
-let token = localStorage.getItem('duocli_token') || '';
+
+// ========== 多主机配置 ==========
+// Each saved host keeps its own base URL and token. `API` and `token` always
+// point at the active host; SSE runs for every host so the session list can show
+// all machines at once with host badges.
+
+const LEGACY_TOKEN_KEY = 'duocli_token';
+let hosts = [];
+let activeHostId = '';
+let API = location.origin;
+let token = '';
 let currentSessionId = null;
-let sseSource = null;
 // bump in lockstep with sw.js CACHE_NAME so a stale client cache is visible
-const CLIENT_BUILD = 'posse-v29';
+const CLIENT_BUILD = 'posse-v31';
 let lastServerInfo = null;
+
+function persistHosts() {
+  try {
+    localStorage.setItem(hostListHelpers.STORAGE_HOSTS_KEY, hostListHelpers.serializeHosts(hosts));
+    localStorage.setItem(hostListHelpers.STORAGE_ACTIVE_HOST_KEY, activeHostId || '');
+    // Keep the legacy single-token key synced with the active host so an old cached client still works.
+    if (token) localStorage.setItem(LEGACY_TOKEN_KEY, token);
+    else localStorage.removeItem(LEGACY_TOKEN_KEY);
+  } catch {}
+}
+
+function currentHost() {
+  return hostListHelpers.activeHost(hosts, activeHostId);
+}
+
+function hostById(id) {
+  return hosts.find(host => host.id === id) || null;
+}
+
+function applyActiveHost() {
+  const host = currentHost();
+  if (host) {
+    activeHostId = host.id;
+    API = host.baseUrl;
+    token = host.token || '';
+  } else {
+    activeHostId = '';
+    API = location.origin;
+    token = '';
+  }
+  renderHostSwitcher();
+}
+
+function setActiveHost(id) {
+  const host = hostListHelpers.activeHost(hosts, id);
+  if (!host) return false;
+  activeHostId = host.id;
+  applyActiveHost();
+  persistHosts();
+  return true;
+}
+
+function loadHostState() {
+  const migrated = hostListHelpers.migrateLegacyHosts({
+    storedHosts: localStorage.getItem(hostListHelpers.STORAGE_HOSTS_KEY),
+    storedActiveId: localStorage.getItem(hostListHelpers.STORAGE_ACTIVE_HOST_KEY),
+    legacyToken: localStorage.getItem(LEGACY_TOKEN_KEY) || '',
+    origin: location.origin,
+    urlToken: urlToken || '',
+  });
+  hosts = migrated.hosts;
+  activeHostId = migrated.activeId;
+  applyActiveHost();
+  persistHosts();
+}
+
+loadHostState();
 
 // xterm.js 相关
 let term = null;
@@ -47,8 +112,11 @@ let copyToastTimer = null;
 let isUserScrolling = false;
 let scrollToBottomTimer = null;
 let userScrollReleaseTimer = null;
-let sseReconnectTimer = null;
-let sseReconnectAttempt = 0;
+let sseSources = new Map();          // hostId -> EventSource
+let sseReconnectTimers = new Map();  // hostId -> timeout
+let sseReconnectAttempts = new Map(); // hostId -> attempt count
+let hostSnapshots = new Map();       // hostId -> normalized session snapshot
+let hostStatuses = new Map();        // hostId -> { loading, error }
 const WEAK_NETWORK_STORAGE_KEY = 'duocli_weak_network_mode';
 const MOBILE_LAST_CWD_KEY = 'duocli_mobile_last_cwd';
 const MOBILE_LAST_PRESET_KEY = 'duocli_mobile_last_preset';
@@ -359,12 +427,46 @@ function getLineTextByTouchY(clientY) {
 
 // ========== 登录 ==========
 
-function logout() {
+function prepareLoginForm() {
+  const host = currentHost();
+  const urlInput = $('login-host-url');
+  if (urlInput) urlInput.value = (host && host.baseUrl) || location.origin;
+  const labelInput = $('login-host-label');
+  if (labelInput) labelInput.value = (host && host.label) || '';
+  $('login-error').textContent = '';
+}
+
+function clearActiveHostToken() {
+  const host = currentHost();
+  if (host) {
+    hosts = hostListHelpers.upsertHost(hosts, { id: host.id, baseUrl: host.baseUrl, token: '' });
+    activeHostId = host.id;
+    API = host.baseUrl;
+  } else {
+    API = location.origin;
+  }
   token = '';
-  localStorage.removeItem('duocli_token');
+  persistHosts();
+}
+
+function logout() {
+  clearActiveHostToken();
   stopSSE();
   closeTerminal();
+  closeAcpSession();
+  if (chatStreamController) { chatStreamController.abort(); chatStreamController = null; }
+  activeChatId = null;
+  currentSessionId = null;
   LanSwitcher.stop();
+  prepareLoginForm();
+  lastServerInfo = null;
+  hostSnapshots.clear();
+  hostStatuses.clear();
+  lastSessionSnapshot = { version: 1, live: [], recent: [] };
+  lastSessions = [];
+  cachedChatSessions = [];
+  chatSessionsLastFetch = 0;
+  lastKnownSessionCwd = '';
   showPage('login-page');
 }
 
@@ -489,6 +591,13 @@ const LanSwitcher = (() => {
     const btn = $('net-mode-btn');
     if (!btn) return;
     if (!token) { btn.style.display = 'none'; return; }
+    // Network mode only applies to the backend that serves this page; remote
+    // hosts stay reachable through their saved base URL.
+    const host = currentHost();
+    if (!host || !hostListHelpers.hostMatchesOrigin(host, location.origin)) {
+      btn.style.display = 'none';
+      return;
+    }
     btn.style.display = 'inline-flex';
     if (isLanMode()) {
       btn.textContent = '🟢 局域网';
@@ -528,18 +637,39 @@ const LanSwitcher = (() => {
 $('login-btn').onclick = async () => {
   const t = $('token-input').value.trim();
   if (!t) return;
+  let baseUrl;
   try {
-    const res = await fetch(`${API}/api/auth`, {
+    const rawBase = $('login-host-url').value.trim() || location.origin;
+    baseUrl = hostListHelpers.normalizeBaseUrl(rawBase);
+  } catch (e) {
+    $('login-error').textContent = '地址无效: ' + e.message;
+    return;
+  }
+  const label = $('login-host-label').value.trim();
+  try {
+    const res = await fetch(hostListHelpers.buildApiUrl(baseUrl, '/api/auth'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: t }),
     });
-    const data = await res.json();
-    if (data.ok) {
-      token = t;
-      localStorage.setItem('duocli_token', t);
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      const existing = hosts.find(host => host.baseUrl === baseUrl);
+      const nextHosts = hostListHelpers.upsertHost(hosts, {
+        id: existing ? existing.id : undefined,
+        baseUrl,
+        label: label || (existing && existing.label) || undefined,
+        token: t,
+      });
+      const saved = nextHosts.find(host => host.baseUrl === baseUrl);
+      hosts = nextHosts;
+      activeHostId = saved ? saved.id : '';
+      applyActiveHost();
+      persistHosts();
+      $('token-input').value = '';
       $('login-error').textContent = '';
-      enterMain();
+      lastServerInfo = null;
+      await enterMain();
     } else {
       $('login-error').textContent = 'Token 错误';
     }
@@ -551,6 +681,296 @@ $('login-btn').onclick = async () => {
 $('token-input').addEventListener('keydown', e => {
   if (e.key === 'Enter') $('login-btn').click();
 });
+
+// ========== 主机切换 ==========
+
+function renderHostSwitcher() {
+  const btn = $('host-switcher-btn');
+  if (!btn) return;
+  const labelEl = $('host-switcher-label');
+  const host = currentHost();
+  const label = host ? hostListHelpers.hostDisplayLabel(host) : '选择主机';
+  if (labelEl) labelEl.textContent = label;
+  btn.title = host ? `当前主机：${label} (${host.baseUrl})` : '选择或添加主机';
+  btn.dataset.hostId = host ? host.id : '';
+  btn.onclick = openHostModal;
+}
+
+function openHostModal() {
+  renderHostList();
+  closeHostForm();
+  const modal = $('host-modal');
+  if (modal) modal.classList.add('active');
+}
+
+function closeHostModal() {
+  const modal = $('host-modal');
+  if (modal) modal.classList.remove('active');
+  closeHostForm();
+}
+
+function renderHostList() {
+  const list = $('host-list');
+  if (!list) return;
+  if (!hosts.length) {
+    list.innerHTML = '<div class="host-empty">还没有保存的主机</div>';
+    return;
+  }
+  list.innerHTML = hosts.map(host => {
+    const isActive = host.id === activeHostId;
+    const needsLogin = !host.token;
+    return `
+      <div class="host-item${isActive ? ' active' : ''}" data-host-id="${escHtml(host.id)}">
+        <button type="button" class="host-item-main" data-host-action="select">
+          <span class="host-item-check">${isActive ? '✓' : ''}</span>
+          <span class="host-item-info">
+            <span class="host-item-label">${escHtml(hostListHelpers.hostDisplayLabel(host))}</span>
+            <span class="host-item-url">${escHtml(host.baseUrl)}${needsLogin ? ' · 需要 Token' : ''}</span>
+          </span>
+        </button>
+        <button type="button" class="host-item-action" data-host-action="edit" title="编辑主机" aria-label="编辑主机">✎</button>
+        <button type="button" class="host-item-action danger" data-host-action="delete" title="删除主机" aria-label="删除主机">✕</button>
+      </div>`;
+  }).join('');
+
+  list.querySelectorAll('.host-item').forEach(row => {
+    const id = row.dataset.hostId;
+    const selectBtn = row.querySelector('[data-host-action="select"]');
+    if (selectBtn) {
+      selectBtn.onclick = () => {
+        const host = hostById(id);
+        if (!host) return;
+        if (!host.token) {
+          switchActiveHost(id, { requireToken: false });
+          return;
+        }
+        switchActiveHost(id);
+      };
+    }
+    const editBtn = row.querySelector('[data-host-action="edit"]');
+    if (editBtn) {
+      editBtn.onclick = (e) => {
+        e.stopPropagation();
+        const host = hostById(id);
+        if (host) openHostForm(host);
+      };
+    }
+    const deleteBtn = row.querySelector('[data-host-action="delete"]');
+    if (deleteBtn) {
+      deleteBtn.onclick = (e) => {
+        e.stopPropagation();
+        deleteHost(id);
+      };
+    }
+  });
+}
+
+function openHostForm(host) {
+  editingHostId = host ? host.id : null;
+  const form = $('host-form');
+  if (!form) return;
+  form.classList.add('active');
+  $('host-label-input').value = host ? host.label : '';
+  $('host-url-input').value = host ? host.baseUrl : '';
+  $('host-token-input').value = '';
+  $('host-token-input').placeholder = host && host.token ? '留空则保留原 Token' : '该主机的 Token';
+  $('host-form-error').textContent = '';
+  $('host-form-save').textContent = host ? '保存' : '添加并切换';
+  const addBtn = $('host-add-btn');
+  if (addBtn) addBtn.style.display = 'none';
+}
+
+function closeHostForm() {
+  editingHostId = null;
+  const form = $('host-form');
+  if (form) form.classList.remove('active');
+  const addBtn = $('host-add-btn');
+  if (addBtn) addBtn.style.display = '';
+  const err = $('host-form-error');
+  if (err) err.textContent = '';
+}
+
+async function saveHostForm() {
+  if (hostFormBusy) return;
+  const label = $('host-label-input').value.trim();
+  const rawUrl = $('host-url-input').value.trim();
+  const newToken = $('host-token-input').value.trim();
+  const errorEl = $('host-form-error');
+  errorEl.textContent = '';
+  let baseUrl;
+  try {
+    if (!rawUrl) throw new Error('请输入后端地址');
+    baseUrl = hostListHelpers.normalizeBaseUrl(rawUrl);
+  } catch (e) {
+    errorEl.textContent = e.message;
+    return;
+  }
+  const editingHost = editingHostId ? hostById(editingHostId) : null;
+  const tokenToSave = newToken || (editingHost ? editingHost.token : '');
+  if (!tokenToSave) {
+    errorEl.textContent = '请输入 Token';
+    return;
+  }
+  const duplicate = hosts.find(host => host.baseUrl === baseUrl && (!editingHost || host.id !== editingHost.id));
+  if (duplicate) {
+    errorEl.textContent = '该后端地址已存在';
+    return;
+  }
+  const needsAuthCheck = !editingHost || editingHost.baseUrl !== baseUrl || editingHost.token !== tokenToSave;
+  if (needsAuthCheck) {
+    hostFormBusy = true;
+    const saveBtn = $('host-form-save');
+    const prevText = saveBtn.textContent;
+    saveBtn.disabled = true;
+    saveBtn.textContent = '验证中…';
+    try {
+      const res = await fetch(hostListHelpers.buildApiUrl(baseUrl, '/api/auth'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: tokenToSave }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        errorEl.textContent = 'Token 错误';
+        return;
+      }
+    } catch (e) {
+      errorEl.textContent = '连接失败: ' + (e?.message || '请检查网络');
+      return;
+    } finally {
+      hostFormBusy = false;
+      saveBtn.disabled = false;
+      saveBtn.textContent = prevText;
+    }
+  }
+
+  const wasEditingActive = !!(editingHost && editingHost.id === activeHostId);
+  const isNewHost = !editingHost;
+  const urlChanged = !!(editingHost && editingHost.baseUrl !== baseUrl);
+  if (editingHost && urlChanged) {
+    hostSnapshots.delete(editingHost.id);
+    hostStatuses.delete(editingHost.id);
+  }
+  hosts = hostListHelpers.upsertHost(hosts, {
+    id: editingHost ? editingHost.id : undefined,
+    baseUrl,
+    label: label || (editingHost ? editingHost.label : undefined),
+    token: tokenToSave,
+  });
+  const saved = hosts.find(host => host.baseUrl === baseUrl);
+
+  if (wasEditingActive) {
+    activeHostId = saved.id;
+    applyActiveHost();
+    persistHosts();
+    closeHostForm();
+    renderHostList();
+    if (urlChanged) {
+      lastServerInfo = null;
+      LanSwitcher.stop();
+      LanSwitcher.start();
+      renderAppVersionLine();
+    }
+    startSSE();
+    void refreshSessions({ fresh: true, showLoading: false });
+    return;
+  }
+
+  if (isNewHost) {
+    activeHostId = saved.id;
+    applyActiveHost();
+    persistHosts();
+    closeHostForm();
+    closeHostModal();
+    startSSE();
+    switchActiveHost(saved.id);
+    return;
+  }
+
+  persistHosts();
+  closeHostForm();
+  renderHostList();
+  startSSE();
+  void refreshSessions({ fresh: true, showLoading: false });
+}
+
+function deleteHost(id) {
+  const host = hostById(id);
+  if (!host) return;
+  if (!confirm(`删除主机「${hostListHelpers.hostDisplayLabel(host)}」？`)) return;
+  hosts = hostListHelpers.removeHost(hosts, id);
+  hostSnapshots.delete(id);
+  hostStatuses.delete(id);
+  if (id === activeHostId) {
+    const next = hosts.find(item => item.token) || hosts[0] || null;
+    activeHostId = next ? next.id : '';
+    applyActiveHost();
+    persistHosts();
+    if (!next) {
+      stopSSE();
+      closeTerminal();
+      closeAcpSession();
+      LanSwitcher.stop();
+      closeHostModal();
+      prepareLoginForm();
+      showPage('login-page');
+      return;
+    }
+    startSSE();
+    switchActiveHost(next.id);
+    return;
+  }
+  applyActiveHost();
+  persistHosts();
+  closeHostForm();
+  renderHostList();
+  startSSE();
+  void refreshSessions({ fresh: true, showLoading: false });
+}
+
+function switchActiveHost(id, { requireToken = true } = {}) {
+  const host = hostById(id);
+  if (!host) return;
+  closeTerminal();
+  closeAcpSession();
+  LanSwitcher.stop();
+  if (chatStreamController) { chatStreamController.abort(); chatStreamController = null; }
+  activeChatId = null;
+  currentSessionId = null;
+  setActiveHost(id);
+  lastServerInfo = null;
+  lastKnownSessionCwd = '';
+  chatSessionsLastFetch = 0;
+  cachedChatSessions = [];
+  closeHostModal();
+  if (requireToken && !host.token) {
+    prepareLoginForm();
+    loadServerInfo();
+    showPage('login-page');
+    return;
+  }
+  showPage('main-page');
+  renderSessionList(buildAggregatedSnapshot());
+  renderAppVersionLine();
+  refreshRecentCwdOptions();
+  pullCustomPresetsFromServer();
+  renderPresetSelect();
+  LanSwitcher.start();
+  void refreshActiveHostSessions();
+}
+
+let editingHostId = null;
+let hostFormBusy = false;
+
+function initHostEvents() {
+  $('host-modal-close').onclick = closeHostModal;
+  $('host-modal').onclick = (e) => {
+    if (e.target === $('host-modal')) closeHostModal();
+  };
+  $('host-add-btn').onclick = () => openHostForm(null);
+  $('host-form-cancel').onclick = closeHostForm;
+  $('host-form-save').onclick = saveHostForm;
+}
 
 // ========== 设备页 ==========
 
@@ -851,6 +1271,7 @@ async function renderAppVersionLine() {
 }
 
 let enterMainPromise = null;
+let devicePageInitialized = false;
 
 async function enterMain() {
   if (enterMainPromise) return enterMainPromise;
@@ -864,7 +1285,10 @@ async function enterMain() {
 
 async function initializeMain() {
   showPage('main-page');
-  initDevicePage();
+  if (!devicePageInitialized) {
+    devicePageInitialized = true;
+    initDevicePage();
+  }
   renderAppVersionLine();
   await refreshSessions({ fresh: true });
   await refreshRecentCwdOptions();
@@ -879,29 +1303,168 @@ async function initializeMain() {
   LanSwitcher.start();
 }
 
-async function loadSessionSnapshot(fresh = false) {
-  try {
-    const suffix = fresh ? '?fresh=1' : '';
-    return sessionListHelpers.normalizeSessionSnapshot(await api(`/api/session-list${suffix}`));
-  } catch (e) {
-    if (e?.status !== 404) throw e;
-    return sessionListHelpers.normalizeLegacySessions(await api('/api/sessions'));
+function hostApiUrl(host, path) {
+  return hostListHelpers.buildApiUrl(host.baseUrl, path);
+}
+
+function hostFetch(host, path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  if (host.token) headers['Authorization'] = `Bearer ${host.token}`;
+  return fetch(hostApiUrl(host, path), { ...opts, headers });
+}
+
+async function loadSessionSnapshotForHost(host, fresh = false) {
+  const suffix = fresh ? '?fresh=1' : '';
+  let res = await hostFetch(host, `/api/session-list${suffix}`);
+  if (res.status === 404) {
+    res = await hostFetch(host, '/api/sessions');
+    if (!res.ok) {
+      const err = new Error(res.status === 401 ? '未授权' : `请求失败 (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    return sessionListHelpers.normalizeLegacySessions(await res.json());
   }
+  if (!res.ok) {
+    const err = new Error(res.status === 401 ? '未授权' : `请求失败 (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return sessionListHelpers.normalizeSessionSnapshot(await res.json());
+}
+
+function hostsWithTokens() {
+  return hosts.filter(host => host.token);
+}
+
+function buildAggregatedSnapshot() {
+  const multiHost = hosts.length > 1;
+  const live = [];
+  const recent = [];
+  for (const host of hosts) {
+    const snapshot = hostSnapshots.get(host.id);
+    if (!snapshot) continue;
+    const decorate = (session) => {
+      if (!multiHost) return session;
+      return { ...session, _hostId: host.id, _hostLabel: hostListHelpers.hostDisplayLabel(host) };
+    };
+    for (const session of snapshot.live) live.push(decorate(session));
+    for (const session of snapshot.recent) recent.push(decorate(session));
+  }
+  recent.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  return { version: 1, live, recent };
+}
+
+function hasAnyCachedSessions() {
+  for (const snapshot of hostSnapshots.values()) {
+    if ((snapshot.live && snapshot.live.length) || (snapshot.recent && snapshot.recent.length)) return true;
+  }
+  return false;
+}
+
+function hostErrors() {
+  const out = [];
+  for (const host of hostsWithTokens()) {
+    const status = hostStatuses.get(host.id);
+    if (status && status.error) out.push({ host, error: status.error });
+  }
+  return out;
+}
+
+function renderHostErrorsBanner() {
+  const errors = hostErrors();
+  if (!errors.length) return '';
+  return `<div class="host-error-banner" id="host-error-banner">⚠ ${errors.map(item =>
+    `${escHtml(hostListHelpers.hostDisplayLabel(item.host))}：${escHtml(item.error)}`
+  ).join(' · ')}<span class="host-error-retry">点击重试</span></div>`;
+}
+
+function renderFromHostState() {
+  if (!$('main-page').classList.contains('active')) return;
+  const snapshot = buildAggregatedSnapshot();
+  if (!snapshot.live.length && !snapshot.recent.length) {
+    const targets = hostsWithTokens();
+    const loading = targets.some(host => {
+      const status = hostStatuses.get(host.id);
+      return !status || status.loading;
+    });
+    if (loading) {
+      renderSessionListState('loading');
+      return;
+    }
+    const errors = hostErrors();
+    if (targets.length && errors.length === targets.length) {
+      renderSessionListState('error', errors[0].error || '请检查网络后重试');
+      return;
+    }
+  }
+  renderSessionList(snapshot);
 }
 
 async function refreshSessions({ fresh = false, showLoading = true } = {}) {
-  if (showLoading && lastSessionSnapshot.live.length === 0 && lastSessionSnapshot.recent.length === 0) {
-    renderSessionListState('loading');
-  }
-  try {
-    const snapshot = await loadSessionSnapshot(fresh);
-    renderSessionList(snapshot);
+  const targets = hostsWithTokens();
+  if (!targets.length) {
+    renderSessionListState('empty');
     return true;
-  } catch (e) {
-    console.error('刷新会话失败', e);
-    renderSessionListState('error', e?.message || '请检查网络后重试');
+  }
+  if (showLoading && !hasAnyCachedSessions()) renderSessionListState('loading');
+  for (const host of targets) {
+    const prev = hostStatuses.get(host.id) || {};
+    hostStatuses.set(host.id, { loading: true, error: prev.error || '' });
+  }
+  let anySuccess = false;
+  let lastError = null;
+  await Promise.all(targets.map(async host => {
+    try {
+      const snapshot = await loadSessionSnapshotForHost(host, fresh);
+      hostSnapshots.set(host.id, snapshot);
+      hostStatuses.set(host.id, { loading: false, error: '' });
+      anySuccess = true;
+    } catch (e) {
+      console.error('刷新会话失败', hostListHelpers.hostDisplayLabel(host), e);
+      lastError = e;
+      hostStatuses.set(host.id, { loading: false, error: e?.message || '请检查网络后重试' });
+      if (e?.status === 401 && host.id === activeHostId) {
+        // Active host token expired: drop just that token and return to login.
+        logout();
+      }
+    }
+  }));
+  if (!$('main-page').classList.contains('active')) return anySuccess;
+  const snapshot = buildAggregatedSnapshot();
+  if (!anySuccess && !snapshot.live.length && !snapshot.recent.length) {
+    renderSessionListState('error', lastError?.message || '请检查网络后重试');
     return false;
   }
+  renderSessionList(snapshot);
+  return anySuccess;
+}
+
+async function refreshHostSessions(host, { fresh = false, showLoading = false } = {}) {
+  if (!host || !host.token) return false;
+  if (showLoading && !hasAnyCachedSessions()) renderSessionListState('loading');
+  const prev = hostStatuses.get(host.id) || {};
+  hostStatuses.set(host.id, { loading: true, error: prev.error || '' });
+  try {
+    const snapshot = await loadSessionSnapshotForHost(host, fresh);
+    hostSnapshots.set(host.id, snapshot);
+    hostStatuses.set(host.id, { loading: false, error: '' });
+  } catch (e) {
+    console.error('刷新会话失败', hostListHelpers.hostDisplayLabel(host), e);
+    hostStatuses.set(host.id, { loading: false, error: e?.message || '请检查网络后重试' });
+    if (e?.status === 401 && host.id === activeHostId) {
+      logout();
+      return false;
+    }
+  }
+  renderFromHostState();
+  return !(hostStatuses.get(host.id) || {}).error;
+}
+
+async function refreshActiveHostSessions() {
+  const host = currentHost();
+  if (!host || !host.token) return false;
+  return refreshHostSessions(host, { fresh: true, showLoading: false });
 }
 
 async function refreshRecentCwdOptions() {
@@ -967,10 +1530,11 @@ function toggleFolderCollapsed(key) {
 function groupSessionsByFolder(sessions) {
   const groups = new Map();
   for (const s of sessions) {
-    const key = normalizeSessionCwd(s.cwd) || '__other__';
+    const baseKey = normalizeSessionCwd(s.cwd) || '__other__';
+    const key = s._hostId ? `${s._hostId}:${baseKey}` : baseKey;
     let g = groups.get(key);
     if (!g) {
-      g = { key, label: folderLabelFromCwd(s.cwd), sessions: [], lastActivity: 0 };
+      g = { key, label: folderLabelFromCwd(s.cwd), hostLabel: s._hostLabel || '', sessions: [], lastActivity: 0 };
       groups.set(key, g);
     }
     g.sessions.push(s);
@@ -986,8 +1550,9 @@ function sessionCardHtml(s) {
   const tagHtml = dn
     ? `<span class="cli-tag" style="--cli-c:${tagColor};--cli-bg:${tagBg}">${escHtml(dn)}</span>`
     : '';
+  const hostBadge = s._hostLabel ? `<span class="host-badge">${escHtml(s._hostLabel)}</span>` : '';
   return `
-  <div class="session-card" data-id="${s.id}">
+  <div class="session-card" data-id="${escHtml(s.id)}"${s._hostId ? ` data-host-id="${escHtml(s._hostId)}"` : ''}>
     <div class="status-dot ${s.status}"></div>
     <div class="session-info">
       <div class="session-title-row">
@@ -995,6 +1560,7 @@ function sessionCardHtml(s) {
         ${tagHtml}
       </div>
       <div class="session-meta">
+        ${hostBadge}
         <span class="session-time">${formatTime(s.createdAt)}</span>
         <span class="session-cwd">${escHtml((s.cwd || '').split('/').pop() || s.cwd || '')}</span>
       </div>
@@ -1005,8 +1571,9 @@ function sessionCardHtml(s) {
 
 function recentSessionCardHtml(s) {
   const label = chatHelpers.getResumeAgentLabel(s.agent);
+  const hostBadge = s._hostLabel ? `<span class="host-badge">${escHtml(s._hostLabel)}</span>` : '';
   return `
-  <div class="session-card recent-session-card" data-recent-id="${escHtml(s.id)}">
+  <div class="session-card recent-session-card" data-recent-id="${escHtml(s.id)}"${s._hostId ? ` data-host-id="${escHtml(s._hostId)}"` : ''}>
     <div class="status-dot inactive"></div>
     <div class="session-info">
       <div class="session-title-row">
@@ -1014,6 +1581,7 @@ function recentSessionCardHtml(s) {
         <span class="cli-tag">${escHtml(label)}</span>
       </div>
       <div class="session-meta">
+        ${hostBadge}
         <span class="session-time">${formatTime(s.updatedAt)}</span>
         <span class="session-cwd">${escHtml(shortenPath(s.cwd || '', 32))}</span>
       </div>
@@ -1057,6 +1625,13 @@ function renderSessionList(snapshot) {
   const list = $('session-list');
 
   if (!sessions.length && !recent.length) {
+    const errors = hostErrors();
+    if (errors.length) {
+      renderSessionListState('error', errors.map(item =>
+        `${hostListHelpers.hostDisplayLabel(item.host)}：${item.error}`
+      ).join(' · '));
+      return;
+    }
     renderSessionListState('empty');
     return;
   }
@@ -1073,6 +1648,7 @@ function renderSessionList(snapshot) {
       <div class="folder-header" data-folder-key="${escHtml(g.key)}">
         <span class="folder-caret">▾</span>
         <span class="folder-name">${escHtml(g.label)}</span>
+        ${g.hostLabel ? `<span class="host-badge folder-host-badge">${escHtml(g.hostLabel)}</span>` : ''}
         <span class="folder-count">${g.sessions.length}</span>
       </div>
       <div class="folder-sessions">${cards}</div>
@@ -1086,7 +1662,11 @@ function renderSessionList(snapshot) {
     ? `<div class="recent-sessions"><div class="session-section-header"><span>Recent</span><span class="session-section-count">${recent.length}</span></div>${recent.map(recentSessionCardHtml).join('')}</div>`
     : '';
 
-  list.innerHTML = activeSection + recentSection;
+  list.innerHTML = renderHostErrorsBanner() + activeSection + recentSection;
+  const errorBanner = $('host-error-banner');
+  if (errorBanner) {
+    errorBanner.onclick = () => void refreshSessions({ fresh: true, showLoading: false });
+  }
 
   list.querySelectorAll('.folder-header').forEach(header => {
     header.onclick = () => {
@@ -1098,9 +1678,14 @@ function renderSessionList(snapshot) {
   list.querySelectorAll('.session-card').forEach(card => {
     if (card.dataset.recentId) return;
     const id = card.dataset.id;
-    const session = lastSessionSnapshot.live.find(s => s.id === id);
+    const hostId = card.dataset.hostId || '';
+    const session = lastSessionSnapshot.live.find(s =>
+      s.id === id && (!hostId || !s._hostId || s._hostId === hostId)
+    );
     card.onclick = () => {
-      if (session && session.isAcp) {
+      if (!session) return;
+      ensureActiveHostForSession(session);
+      if (session.isAcp) {
         openAcpSession(id, session.title || session.presetCommand || 'Agent');
       } else {
         openSession(id);
@@ -1110,8 +1695,12 @@ function renderSessionList(snapshot) {
 
   list.querySelectorAll('.recent-session-card').forEach(card => {
     card.onclick = () => {
-      const session = lastSessionSnapshot.recent.find(item => item.id === card.dataset.recentId);
+      const hostId = card.dataset.hostId || '';
+      const session = lastSessionSnapshot.recent.find(item =>
+        item.id === card.dataset.recentId && (!hostId || !item._hostId || item._hostId === hostId)
+      );
       if (!session) return;
+      ensureActiveHostForSession(session);
       if (session.isAcp && session.acpSessionId) {
         resumeAcpSession(session);
       } else {
@@ -1121,53 +1710,81 @@ function renderSessionList(snapshot) {
   });
 }
 
+function ensureActiveHostForSession(session) {
+  if (!session || !session._hostId || session._hostId === activeHostId) return;
+  switchActiveHost(session._hostId);
+}
+
 // ========== SSE 实时更新 ==========
+
+function hostSseUrl(host) {
+  return hostListHelpers.buildApiUrl(host.baseUrl, `/api/events?token=${encodeURIComponent(host.token)}`);
+}
 
 function startSSE() {
   stopSSE();
+  for (const host of hostsWithTokens()) connectHostSSE(host);
+}
+
+function connectHostSSE(host) {
   const profile = getNetworkProfile();
+  const existing = sseSources.get(host.id);
+  if (existing) existing.close();
+  const source = new EventSource(hostSseUrl(host));
+  sseSources.set(host.id, source);
   let receivedCombinedList = false;
-  sseSource = new EventSource(`${API}/api/events?token=${encodeURIComponent(token)}`);
-  sseSource.onopen = () => {
-    sseReconnectAttempt = 0;
-    void refreshSessions({ showLoading: false });
+
+  source.onopen = () => {
+    sseReconnectAttempts.set(host.id, 0);
+    void refreshHostSessions(host, { showLoading: false });
   };
-  sseSource.addEventListener('session-list', e => {
+  source.addEventListener('session-list', e => {
+    if (sseSources.get(host.id) !== source) return;
     try {
       const snapshot = sessionListHelpers.normalizeSessionSnapshot(JSON.parse(e.data));
       receivedCombinedList = true;
-      if ($('main-page').classList.contains('active')) renderSessionList(snapshot);
-      updateCurrentSessionStatus(snapshot.live);
+      hostSnapshots.set(host.id, snapshot);
+      hostStatuses.set(host.id, { loading: false, error: '' });
+      if (host.id === activeHostId) updateCurrentSessionStatus(snapshot.live);
+      renderFromHostState();
     } catch (error) {
       console.error('会话推送格式错误', error);
     }
   });
-  sseSource.addEventListener('sessions', e => {
+  source.addEventListener('sessions', e => {
+    if (sseSources.get(host.id) !== source) return;
     try {
       const sessions = sessionListHelpers.normalizeLegacySessions(JSON.parse(e.data)).live;
-      if ($('main-page').classList.contains('active')) {
-        renderSessionList({
-          ...lastSessionSnapshot,
-          live: sessions,
-          recent: receivedCombinedList ? lastSessionSnapshot.recent : [],
-        });
-      }
-      updateCurrentSessionStatus(sessions);
+      const current = hostSnapshots.get(host.id) || { version: 1, live: [], recent: [] };
+      hostSnapshots.set(host.id, {
+        ...current,
+        live: sessions,
+        recent: receivedCombinedList ? current.recent : [],
+      });
+      hostStatuses.set(host.id, { loading: false, error: '' });
+      if (host.id === activeHostId) updateCurrentSessionStatus(sessions);
+      renderFromHostState();
     } catch {}
   });
-  sseSource.onerror = () => {
-    stopSSE();
+  source.onerror = () => {
+    if (sseSources.get(host.id) !== source) return;
+    source.close();
+    sseSources.delete(host.id);
     if (navigator.onLine === false) return;
-    if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
-    const delay = Math.min(profile.sseRetryBaseMs * Math.pow(2, sseReconnectAttempt), profile.sseRetryMaxMs) + Math.floor(Math.random() * 600);
-    sseReconnectAttempt++;
-    sseReconnectTimer = setTimeout(() => {
-      sseReconnectTimer = null;
+    const prevTimer = sseReconnectTimers.get(host.id);
+    if (prevTimer) clearTimeout(prevTimer);
+    const attempt = sseReconnectAttempts.get(host.id) || 0;
+    const delay = Math.min(profile.sseRetryBaseMs * Math.pow(2, attempt), profile.sseRetryMaxMs) + Math.floor(Math.random() * 600);
+    sseReconnectAttempts.set(host.id, attempt + 1);
+    const timer = setTimeout(() => {
+      sseReconnectTimers.delete(host.id);
+      const latest = hostById(host.id);
       // 只在主页面时维持 SSE，减少弱网反复连接抖动
-      if ($('main-page').classList.contains('active')) {
-        startSSE();
+      if (latest && latest.token && $('main-page').classList.contains('active')) {
+        connectHostSSE(latest);
       }
     }, delay);
+    sseReconnectTimers.set(host.id, timer);
   };
 }
 
@@ -1178,8 +1795,10 @@ function updateCurrentSessionStatus(sessions) {
 }
 
 function stopSSE() {
-  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
-  if (sseSource) { sseSource.close(); sseSource = null; }
+  for (const timer of sseReconnectTimers.values()) clearTimeout(timer);
+  sseReconnectTimers.clear();
+  for (const source of sseSources.values()) source.close();
+  sseSources.clear();
 }
 
 // 发送输入：普通文本走 input_b64；回车统一补发 hex(0d)，避免仅靠字符串换行不执行
@@ -1646,8 +2265,7 @@ function connectWebSocket(sessionId) {
   hideWeakNetworkPrompt();
   const profile = getNetworkProfile();
 
-  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${protocol}//${location.host}/ws?token=${encodeURIComponent(token)}`;
+  const wsUrl = hostListHelpers.buildWsUrl(API, '/ws', token);
   ws = new WebSocket(wsUrl);
 
   ws.onopen = () => {
@@ -2491,8 +3109,9 @@ async function openSession(id) {
     const sessions = await api('/api/sessions');
     if (Array.isArray(sessions) && !sessions.find(x => x.id === id)) {
       console.warn('[openSession] session no longer exists, removing dead card:', id);
-      lastSessionSnapshot = { ...lastSessionSnapshot, live: sessions.filter(x => x.id !== id) };
-      renderSessionList(lastSessionSnapshot);
+      const current = hostSnapshots.get(activeHostId) || { version: 1, live: [], recent: [] };
+      hostSnapshots.set(activeHostId, { ...current, live: sessions });
+      renderSessionList(buildAggregatedSnapshot());
       showCopyToast('会话已不存在，已从列表移除');
       return;
     }
@@ -3267,7 +3886,7 @@ async function resumeSession(cwd, cmd) {
   try {
     if (cwd) localStorage.setItem(MOBILE_LAST_CWD_KEY, cwd);
     await openAcpOrTerminalSession(cmd, cwd);
-    await refreshSessions({ fresh: true });
+    await refreshActiveHostSessions();
   } catch (e) {
     alert('恢复失败: ' + e.message);
   }
@@ -3277,6 +3896,7 @@ async function resumeSession(cwd, cmd) {
 // sessionId so the user picks up where they left off on mobile.
 async function resumeAcpSession(session) {
   if (!session || !session.acpSessionId) return;
+  ensureActiveHostForSession(session);
   try {
     const res = await api(`/api/acp/sessions/acp-resume-${Date.now()}/load`, {
       method: 'POST',
@@ -3290,7 +3910,7 @@ async function resumeAcpSession(session) {
     // Replay updates arrive via the SSE 'acp:replay' event when connectAcpSse
     // opens the stream; the load response also includes them but the SSE path
     // is the canonical replay delivery for mobile.
-    await refreshSessions({ fresh: true });
+    await refreshActiveHostSessions();
   } catch (e) {
     alert('恢复 ACP 失败: ' + e.message);
   }
@@ -3495,7 +4115,7 @@ loadServerInfo();
 window.addEventListener('online', () => {
   if ($('main-page').classList.contains('active') && token) {
     void refreshSessions({ fresh: true, showLoading: false });
-    if (!sseSource) startSSE();
+    if (hosts.some(host => host.token && !sseSources.has(host.id))) startSSE();
   }
   if (currentSessionId && $('detail-page').classList.contains('active') && (!ws || ws.readyState !== WebSocket.OPEN)) {
     connectWebSocket(currentSessionId);
@@ -3509,28 +4129,31 @@ window.addEventListener('offline', () => {
 // ========== 初始化：自动验证 token 并进入主页 ==========
 
 async function init() {
-  const savedToken = localStorage.getItem('duocli_token');
-  if (!savedToken) {
+  const host = currentHost();
+  if (!host || !host.token) {
+    prepareLoginForm();
     showPage('login-page');
     return;
   }
 
-  // 验证 token 是否有效
+  // 验证当前主机的 token 是否有效
   try {
-    const res = await fetch(`${API}/api/auth`, {
+    const res = await fetch(hostListHelpers.buildApiUrl(host.baseUrl, '/api/auth'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: savedToken }),
+      body: JSON.stringify({ token: host.token }),
     });
-    const data = await res.json();
-    if (data.ok) {
-      token = savedToken;
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
       await enterMain();
     } else {
-      localStorage.removeItem('duocli_token');
+      clearActiveHostToken();
+      prepareLoginForm();
+      $('login-error').textContent = 'Token 错误';
       showPage('login-page');
     }
   } catch (e) {
+    prepareLoginForm();
     $('login-error').textContent = '连接失败: ' + (e?.message || '请检查网络');
     showPage('login-page');
   }
@@ -3859,5 +4482,6 @@ $('session-retry-btn').onclick = () => {
 };
 
 initChatEvents();
+initHostEvents();
 
 init();
