@@ -450,6 +450,23 @@ export function startRemoteServer(
   const app = express();
   const server = http.createServer(app);
 
+  // Cross-origin mobile client support: a mobile page served by one Posse backend can
+  // call another backend's API/SSE directly. Auth is a Bearer token (no cookies), so
+  // a wildcard origin is safe and lets every mobile host page reach any saved host.
+  app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    if (req.headers['access-control-request-private-network'] === 'true') {
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json());
 
   // Static files: serve the mobile/client directory

@@ -21,6 +21,8 @@
       <h1>Posse</h1>
       <p>远程终端控制</p>
       <div id="server-info" class="server-info"></div>
+      <input type="text" id="login-host-label" class="login-host-input" placeholder="主机名称（可选）" autocomplete="off">
+      <input type="url" id="login-host-url" class="login-host-input" placeholder="后端地址（默认当前站点）" autocomplete="off" autocapitalize="off" spellcheck="false">
       <input type="password" id="token-input" placeholder="输入 Token" autocomplete="off">
       <button id="login-btn">连接</button>
       <div id="login-error" class="error"></div>
@@ -31,7 +33,10 @@
   <div id="main-page" class="page">
     <header id="header">
       <div class="header-left">
-        <h2>Posse</h2>
+        <button id="host-switcher-btn" class="host-switcher-btn" type="button" title="切换主机">
+          <span id="host-switcher-label" class="host-switcher-label">Posse</span>
+          <span class="host-switcher-caret" aria-hidden="true">▾</span>
+        </button>
         <button id="net-mode-btn" class="net-mode-btn" style="display:none;" title="切换网络模式"></button>
       </div>
       <div class="header-right">
@@ -172,6 +177,31 @@
     </div>
   </div>
 
+  <!-- 主机管理弹窗 -->
+  <div id="host-modal" class="modal">
+    <div class="modal-content host-modal-content">
+      <div class="modal-header">
+        <h3>主机</h3>
+        <button id="host-modal-close" class="modal-close" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div id="host-list" class="host-list"></div>
+      <button id="host-add-btn" class="host-add-btn" type="button">＋ 添加主机</button>
+      <div id="host-form" class="host-form">
+        <label for="host-label-input">名称</label>
+        <input id="host-label-input" type="text" placeholder="例如：开发机" autocomplete="off">
+        <label for="host-url-input">后端地址</label>
+        <input id="host-url-input" type="url" placeholder="https://your-host.ts.net 或 http://192.168.1.20:9800" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <label for="host-token-input">Token</label>
+        <input id="host-token-input" type="password" placeholder="该主机的 Token" autocomplete="off">
+        <div id="host-form-error" class="error"></div>
+        <div class="modal-actions">
+          <button id="host-form-cancel" class="btn-secondary" type="button">取消</button>
+          <button id="host-form-save" class="btn-primary" type="button">添加并切换</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 设备页 -->
   <div id="device-page" class="page">
     <header>
@@ -239,6 +269,7 @@
   <script src="addon-web-links.js"></script>
   <script src="chat-helpers.js"></script>
   <script src="session-list-helpers.js"></script>
+  <script src="host-list-helpers.js"></script>
   <script src="acp-helpers.js"></script>
   <script src="app.js"></script>
 </body>
