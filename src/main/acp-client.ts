@@ -319,8 +319,9 @@ function buildBrowserInstructionBlocks(): { type: 'text'; text: string }[] {
     type: 'text',
     text: [
       '[Posse environment note]',
-      'Built-in browser via "posse-browser" MCP tools (browser_get_state, browser_navigate, browser_screenshot, browser_dom_snapshot, browser_click, browser_type, browser_keypress, browser_scroll). Prefer it over any external/headless browser for web app testing.',
-      'User is already logged in (persist:posse-browser-default) — reuse that session, don\'t ask to re-auth. Never request/print/exfiltrate cookies, passwords, MFA codes, auth headers, or secrets (tools don\'t expose them). Screenshots are pixel-only; DOM snapshots are sanitized.',
+      'Built-in browser via "posse-browser" MCP tools (browser_get_state, browser_open_tab, browser_activate_tab, browser_navigate, browser_screenshot, browser_dom_snapshot, browser_click, browser_type, browser_keypress, browser_scroll, browser_history). Prefer it over any external/headless browser for web app testing.',
+      'Tabs have stable IDs (e.g. "tab-2"): browser_get_state lists every tab and the agent-controlled tab; pass tabId to target a specific tab (omitted = active tab). browser_open_tab opens a managed tab and returns its tabId.',
+      'User is already logged in (persist:posse-browser-default; private profile is temporary) — reuse that session, don\'t ask to re-auth. Never request/print/exfiltrate cookies, passwords, MFA codes, auth headers, or secrets (tools don\'t expose them). Screenshots are pixel-only; DOM snapshots are sanitized; browser_history exposes only URL, title, origin, and visit time.',
       '',
       '[ChatGPT delegation (issue #121)]',
       'On explicit user ask ("ask ChatGPT", "ChatGPT\'s take", "continue in ChatGPT", "second opinion from ChatGPT"), use the `posse chatgpt` CLI — not another model/API. Reuses the same logged-in browser over a local socket.',

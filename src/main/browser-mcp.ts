@@ -84,6 +84,8 @@ const selectorSchema = z.union([
   z.object({ text: z.string() }),
 ]);
 
+const tabIdSchema = z.string().optional().describe('Stable tab ID (e.g. "tab-2") from browser_get_state. Omit to target the active tab.');
+
 // Keep MCP tool surface minimal + explicit (mirrors the #103 issue): get_state,
 // screenshot, dom_snapshot, click, type, navigate. Plus scroll + keypress as small
 // extras that make the agent able to reach content off-screen / in dialogs.
@@ -101,30 +103,74 @@ const server = new McpServer(
 
 server.tool(
   'browser_get_state',
-  'Return the current URL, title, loading state, and navigation flags of the user\'s visible embedded browser. No arguments.',
-  {},
-  async () => {
-    const state = await callBridge('state');
+  'Return the active (or specified) tab\'s URL, title, loading state, and navigation flags, plus every open tab by stable ID and which tab the agent currently controls. Optional tabId.',
+  { tabId: tabIdSchema },
+  async ({ tabId }) => {
+    const state = await callBridge('state', tabId ? { tabId } : {});
     return { content: [{ type: 'text', text: asText(state) }] };
   },
 );
 
 server.tool(
+  'browser_open_tab',
+  'Open a URL in a new managed Posse browser tab and return its stable tab ID. Uses the same URL validation as address-bar navigation.',
+  {
+    url: z.string().describe('Absolute URL to load (http/https). Relative paths rejected.'),
+    profileId: z.enum(['default', 'private']).optional().describe('Browser profile for the new tab (default persistent, private temporary).'),
+  },
+  async ({ url, profileId }) => {
+    const result = await callBridge('open-tab', profileId ? { url, profileId } : { url });
+    return { content: [{ type: 'text', text: asText(result) }] };
+  },
+);
+
+server.tool(
+  'browser_activate_tab',
+  'Activate a Posse browser tab by stable tab ID and mark it as the tab the agent controls.',
+  { tabId: z.string().describe('Stable tab ID from browser_get_state.') },
+  async ({ tabId }) => {
+    const result = await callBridge('activate-tab', { tabId });
+    return { content: [{ type: 'text', text: asText(result) }] };
+  },
+);
+
+server.tool(
+  'browser_history',
+  'Search sanitized browsing history for the current tab profile. Returns only URL, title, origin, visit time, and entry ID — never cookies, form values, credentials, or auth data.',
+  {
+    query: z.string().optional().describe('Search tokens matched against title, URL, and origin.'),
+    from: z.number().optional().describe('Earliest visit time (epoch ms).'),
+    to: z.number().optional().describe('Latest visit time (epoch ms).'),
+  },
+  async ({ query, from, to }) => {
+    const payload: Record<string, unknown> = {};
+    if (typeof query === 'string') payload.query = query;
+    if (typeof from === 'number') payload.from = from;
+    if (typeof to === 'number') payload.to = to;
+    const result = await callBridge('history', payload);
+    return { content: [{ type: 'text', text: asText(result) }] };
+  },
+);
+
+server.tool(
   'browser_navigate',
-  'Navigate the user\'s visible embedded browser to a URL. Uses the same validation as manual address-bar navigation (browser-controller normalizeBrowserUrl). The user\'s persisted login session is reused.',
-  { url: z.string().describe('Absolute URL to load (http/https). Relative paths rejected.') },
-  async ({ url }) => {
-    const result = await callBridge('navigate', { url });
+  'Navigate the active (or specified tabId) Posse browser tab to a URL. Uses the same validation as manual address-bar navigation (browser-controller normalizeBrowserUrl). The user\'s persisted login session is reused.',
+  {
+    url: z.string().describe('Absolute URL to load (http/https). Relative paths rejected.'),
+    tabId: tabIdSchema,
+  },
+  async ({ url, tabId }) => {
+    const result = await callBridge('navigate', tabId ? { url, tabId } : { url });
     return { content: [{ type: 'text', text: asText(result) }] };
   },
 );
 
 server.tool(
   'browser_screenshot',
-  'Capture a PNG screenshot of the user\'s visible embedded browser. No macOS Screen Recording permission required — uses the WebContents backing store. Returns base64 PNG. No DOM/secret content embedded, pixels only.',
-  {},
-  async () => {
-    const result = (await callBridge('screenshot')) as { data?: string };
+  'Capture a PNG screenshot of the specified (or active) Posse browser tab. No macOS Screen Recording permission required — uses the WebContents backing store. Returns base64 PNG. No DOM/secret content embedded, pixels only.',
+  { tabId: tabIdSchema },
+  async ({ tabId }) => {
+    const result = (await callBridge('screenshot', tabId ? { tabId } : {})) as { data?: string };
     if (typeof result.data !== 'string' || !result.data.startsWith('data:image/png;base64,')) {
       throw new Error('screenshot did not return a base64 PNG data URL');
     }
@@ -139,6 +185,7 @@ server.tool(
   {
     selector: selectorSchema.optional().describe('Optional element selector. Omit for the whole body.'),
     maxDepth: z.number().int().min(1).max(8).optional().describe('Max nesting depth (1-8, default 4).'),
+    tabId: tabIdSchema,
   },
   async (args) => {
     const result = await callBridge('dom-snapshot', args as Record<string, unknown>);
@@ -153,6 +200,7 @@ server.tool(
     x: z.number().describe('X pixel coordinate.'),
     y: z.number().describe('Y pixel coordinate.'),
     button: z.enum(['left', 'right', 'middle']).optional().describe('Default left.'),
+    tabId: tabIdSchema,
   },
   async (args) => {
     const result = await callBridge('click', args as Record<string, unknown>);
@@ -167,6 +215,7 @@ server.tool(
     text: z.string().describe('Text to type.'),
     selector: selectorSchema.optional().describe('Element to focus before typing. Omit to use current focus.'),
     submit: z.boolean().optional().describe('Press Enter after typing.'),
+    tabId: tabIdSchema,
   },
   async (args) => {
     const result = await callBridge('type', args as Record<string, unknown>);
@@ -177,7 +226,10 @@ server.tool(
 server.tool(
   'browser_keypress',
   'Send a single keydown+keyup. Use for Enter, Tab, Escape, Arrow keys, etc. keyCode names follow Electron key codes (e.g. "Return", "Tab", "Escape", "Backspace", "ArrowDown").',
-  { key: z.string().describe('Key code name, e.g. "Return", "Tab", "Escape".') },
+  {
+    key: z.string().describe('Key code name, e.g. "Return", "Tab", "Escape".'),
+    tabId: tabIdSchema,
+  },
   async ({ key }) => {
     const result = await callBridge('keypress', { key });
     return { content: [{ type: 'text', text: asText(result) }] };
@@ -191,6 +243,7 @@ server.tool(
     x: z.number().optional().describe('Horizontal delta. Default 0.'),
     y: z.number().optional().describe('Vertical delta. Default 0.'),
     selector: selectorSchema.optional().describe('Scroll container to target. Omit for the page.'),
+    tabId: tabIdSchema,
   },
   async (args) => {
     const result = await callBridge('scroll', args as Record<string, unknown>);

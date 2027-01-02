@@ -103,9 +103,36 @@ contextBridge.exposeInMainWorld('posse', {
   browserSetBounds: (bounds: { x: number; y: number; width: number; height: number; visible: boolean }) =>
     ipcRenderer.send('browser:set-bounds', bounds),
   browserGetState: () => ipcRenderer.invoke('browser:get-state') as Promise<{
-    url: string; title: string; isLoading: boolean; canGoBack: boolean; canGoForward: boolean;
+    tabId?: string; url: string; title: string; faviconUrl?: string; isLoading: boolean; canGoBack: boolean; canGoForward: boolean;
     security: 'secure' | 'local' | 'insecure' | 'neutral'; error?: string;
   } | null>,
+  browserGetTabs: () => ipcRenderer.invoke('browser:get-tabs') as Promise<{
+    tabs: Array<{
+      id: string; url: string; title: string; faviconUrl?: string; profileId: string;
+      isLoading: boolean; canGoBack: boolean; canGoForward: boolean;
+      security: 'secure' | 'local' | 'insecure' | 'neutral'; error?: string;
+      openerTabId?: string; isPopup: boolean; hasDownload: boolean; agentControlled: boolean;
+    }>;
+    activeTabId: string | null; agentControlledTabId: string | null; closedTabCount: number;
+  } | null>,
+  browserCreateTab: (input?: string, profileId?: string) =>
+    ipcRenderer.invoke('browser:create-tab', input, profileId) as Promise<{ ok: boolean; error?: string }>,
+  browserActivateTab: (tabId: string) => ipcRenderer.invoke('browser:activate-tab', tabId) as Promise<boolean>,
+  browserCloseTab: (tabId: string, force?: boolean) =>
+    ipcRenderer.invoke('browser:close-tab', tabId, force === true) as Promise<{ ok: boolean; confirm?: 'form' | 'download'; error?: string }>,
+  browserDuplicateTab: (tabId: string) => ipcRenderer.invoke('browser:duplicate-tab', tabId) as Promise<{ ok: boolean }>,
+  browserReorderTab: (tabId: string, toIndex: number) => ipcRenderer.invoke('browser:reorder-tab', tabId, toIndex) as Promise<boolean>,
+  browserReopenTab: () => ipcRenderer.invoke('browser:reopen-tab') as Promise<{ ok: boolean }>,
+  browserHistoryList: (profileId: string, query?: string) =>
+    ipcRenderer.invoke('browser:history-list', profileId, query) as Promise<Array<{
+      id: string; url: string; title: string; origin: string; visitedAt: number;
+    }>>,
+  browserHistoryDelete: (profileId: string, entryId: string) =>
+    ipcRenderer.invoke('browser:history-delete', profileId, entryId) as Promise<boolean>,
+  browserHistoryClearRange: (profileId: string, from?: number, to?: number) =>
+    ipcRenderer.invoke('browser:history-clear-range', profileId, from, to) as Promise<number>,
+  browserHistoryClearAll: (profileId: string) =>
+    ipcRenderer.invoke('browser:history-clear-all', profileId) as Promise<number>,
   browserNavigate: (input: string) =>
     ipcRenderer.invoke('browser:navigate', input) as Promise<{ ok: boolean; error?: string }>,
   browserCredentialCandidates: () => ipcRenderer.invoke('browser:credential-candidates') as Promise<{
@@ -140,9 +167,18 @@ contextBridge.exposeInMainWorld('posse', {
   browserResolvePermission: (requestId: string, allow: boolean) =>
     ipcRenderer.invoke('browser:resolve-permission', requestId, allow) as Promise<boolean>,
   onBrowserState: (cb: (state: {
-    url: string; title: string; isLoading: boolean; canGoBack: boolean; canGoForward: boolean;
+    tabId?: string; url: string; title: string; faviconUrl?: string; isLoading: boolean; canGoBack: boolean; canGoForward: boolean;
     security: 'secure' | 'local' | 'insecure' | 'neutral'; error?: string;
   }) => void) => ipcRenderer.on('browser:state', (_event, state) => cb(state)),
+  onBrowserTabs: (cb: (state: {
+    tabs: Array<{
+      id: string; url: string; title: string; faviconUrl?: string; profileId: string;
+      isLoading: boolean; canGoBack: boolean; canGoForward: boolean;
+      security: 'secure' | 'local' | 'insecure' | 'neutral'; error?: string;
+      openerTabId?: string; isPopup: boolean; hasDownload: boolean; agentControlled: boolean;
+    }>;
+    activeTabId: string | null; agentControlledTabId: string | null; closedTabCount: number;
+  }) => void) => ipcRenderer.on('browser:tabs', (_event, state) => cb(state)),
   // #109: which ACP session currently owns browser control (null = none).
   onBrowserAgentOwnership: (cb: (ownerSessionId: string | null) => void) =>
     ipcRenderer.on('browser:agent-ownership', (_event, ownerSessionId) => cb(ownerSessionId)),

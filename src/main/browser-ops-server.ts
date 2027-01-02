@@ -95,6 +95,10 @@ export async function startBrowserOpsServer(manager: EmbeddedBrowserManager): Pr
   const ownershipHandlers = new Set<(owner: string | null) => void>();
 
   const notifyOwnership = () => {
+    // Reflect ownership in the tab strip: claim the active tab for the agent, or
+    // clear every controller's agent-controlled marker when ownership ends.
+    if (ownerSessionId) manager.agentController()?.agentClaimTab?.();
+    else manager.clearAgentControl?.();
     for (const h of ownershipHandlers) {
       try { h(ownerSessionId); } catch { /* handler must not crash the request path */ }
     }
@@ -151,7 +155,7 @@ export async function startBrowserOpsServer(manager: EmbeddedBrowserManager): Pr
       // ownership (acquire on first mutating call).
       const sessionHeader = req.headers['x-posse-session'];
       const sessionId = typeof sessionHeader === 'string' ? sessionHeader : '';
-      const isReadonly = url === '/state' || url === '/screenshot' || url === '/dom-snapshot';
+      const isReadonly = url === '/state' || url === '/screenshot' || url === '/dom-snapshot' || url === '/history';
 
       if (!isReadonly) {
         if (ownerSessionId && sessionId && ownerSessionId !== sessionId) {
@@ -233,22 +237,44 @@ export async function startBrowserOpsServer(manager: EmbeddedBrowserManager): Pr
 }
 
 async function route(url: string, body: unknown, controller: EmbeddedBrowserController): Promise<OpResult> {
+  const input = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const tabId = typeof input.tabId === 'string' && input.tabId.length > 0 ? input.tabId : undefined;
   switch (url) {
     case '/state':
-      return { ok: true, ...controller.agentState() };
+      return { ok: true, ...controller.agentState(tabId) };
 
     case '/navigate': {
-      const input = (body as { url?: unknown }).url;
-      if (typeof input !== 'string') return { ok: false, error: 'url is required.' };
-      return controller.agentNavigate(input);
+      const target = input.url;
+      if (typeof target !== 'string') return { ok: false, error: 'url is required.' };
+      return controller.agentNavigate(target, tabId);
+    }
+
+    case '/open-tab': {
+      const target = input.url;
+      if (typeof target !== 'string') return { ok: false, error: 'url is required.' };
+      const profileId = typeof input.profileId === 'string' ? input.profileId : undefined;
+      return controller.agentOpenTab(target, profileId);
+    }
+
+    case '/activate-tab': {
+      if (!tabId) return { ok: false, error: 'tabId is required.' };
+      return controller.agentActivateTab(tabId);
+    }
+
+    case '/history': {
+      const query = typeof input.query === 'string' ? input.query : '';
+      const range: { from?: number; to?: number } = {};
+      if (typeof input.from === 'number' && Number.isFinite(input.from)) range.from = input.from;
+      if (typeof input.to === 'number' && Number.isFinite(input.to)) range.to = input.to;
+      return controller.agentHistory(query, range);
     }
 
     case '/screenshot':
-      return controller.agentScreenshot();
+      return controller.agentScreenshot(tabId);
 
     case '/dom-snapshot': {
       const opts = (body as { selector?: BrowserAgentElementSelector; maxDepth?: number }) || {};
-      return controller.agentDomSnapshot({ selector: opts.selector, maxDepth: opts.maxDepth });
+      return controller.agentDomSnapshot({ selector: opts.selector, maxDepth: opts.maxDepth }, tabId);
     }
 
     case '/click': {
@@ -256,24 +282,24 @@ async function route(url: string, body: unknown, controller: EmbeddedBrowserCont
       if (!click || typeof click.x !== 'number' || typeof click.y !== 'number') {
         return { ok: false, error: 'x and y are required.' };
       }
-      return controller.agentClick(click);
+      return controller.agentClick(click, tabId);
     }
 
     case '/type': {
       const opts = body as BrowserAgentTypeOptions | undefined;
       if (!opts || typeof opts.text !== 'string') return { ok: false, error: 'text is required.' };
-      return controller.agentType(opts);
+      return controller.agentType(opts, tabId);
     }
 
     case '/keypress': {
-      const key = (body as { key?: unknown }).key;
+      const key = input.key;
       if (typeof key !== 'string') return { ok: false, error: 'key is required.' };
-      return controller.agentKeypress(key);
+      return controller.agentKeypress(key, tabId);
     }
 
     case '/scroll': {
       const opts = (body as { selector?: BrowserAgentElementSelector; x?: number; y?: number }) || {};
-      return controller.agentScroll(opts);
+      return controller.agentScroll(opts, tabId);
     }
 
     default:
