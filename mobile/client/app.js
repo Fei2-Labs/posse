@@ -14,7 +14,7 @@ let token = localStorage.getItem('duocli_token') || '';
 let currentSessionId = null;
 let sseSource = null;
 // bump in lockstep with sw.js CACHE_NAME so a stale client cache is visible
-const CLIENT_BUILD = 'posse-v29';
+const CLIENT_BUILD = 'posse-v30';
 let lastServerInfo = null;
 
 // xterm.js 相关
@@ -2953,6 +2953,8 @@ const BUILTIN_OPTIONS = [
   { value: 'claude --dangerously-skip-permissions', label: 'Claude 全自动' },
   { value: 'codex -c sandbox_mode="danger-full-access" -c approval="never" -c network="enabled"', label: 'Codex 全自动' },
   { value: 'copilot --allow-all --autopilot', label: 'Copilot 全自动' },
+  { value: 'devin --permission-mode dangerous', label: 'Devin 全自动' },
+  { value: 'kiro-cli chat --trust-all-tools', label: 'Kiro 全自动' },
 ];
 
 let customPresetNextId = 1;

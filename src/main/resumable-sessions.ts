@@ -2,9 +2,10 @@
  * Resumable-session discovery + title helpers (pure fs/os/path — NO electron).
  *
  * Extracted from index.ts so BOTH the Electron main process AND the headless backend
- * (which can't import electron) can list resumable Claude/Codex sessions for a cwd and
- * resolve their human-readable titles. The Electron `claude-sessions:list` IPC and the
- * remote-server `/api/resumable` route both call `listResumableSessions`.
+ * (which can't import electron) can list resumable Claude/Codex/Kiro/Copilot/Devin
+ * sessions for a cwd and resolve their human-readable titles. The Electron
+ * `claude-sessions:list` IPC and the remote-server `/api/resumable` route both call
+ * `listResumableSessions`.
  *
  * IMPORTANT: nothing in this file may import from 'electron'.
  */
@@ -20,18 +21,23 @@ export type AgentHistorySession = {
   title: string;
   cwd: string;
   mtimeMs: number;
-  agent: 'claude' | 'codex';
+  agent: 'claude' | 'codex' | 'kiro' | 'copilot' | 'devin';
   resumeCommand: string;
-  // Backing session file path (Codex rollout jsonl). Optional: consumers that
-  // need to delete/archive the session route by this; absent for callers that
-  // don't populate it.
+  // Backing session file path (Claude/Codex jsonl, Kiro json). Optional: consumers that
+  // need to delete/archive the session route by this; absent for sqlite-backed agents
+  // (Copilot/Devin) and callers that don't populate it.
   sourcePath?: string;
   /** Codex ACP subagent metadata. Children are rendered under this parent session. */
   parentSessionId?: string;
   subagentRole?: string;
   subagentPath?: string;
   completed?: boolean;
+  /** Provider-internal repository identity (Copilot) used for project grouping. */
+  repository?: string;
 };
+
+/** Discovery scanners always know the backing source path ('' for sqlite stores). */
+type DiscoveredAgentSession = AgentHistorySession & { sourcePath: string };
 
 const CODEX_UUID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
@@ -480,6 +486,238 @@ export function getCachedClaudeTitle(
   return title;
 }
 
+// --- Kiro: ~/.kiro/sessions/cli/<uuid>.json sidecar (cwd/title/timestamps) ---
+export function discoverKiroSessions(): DiscoveredAgentSession[] {
+  const MAX_FILES = 300;
+  const out: DiscoveredAgentSession[] = [];
+  try {
+    const dir = path.join(os.homedir(), '.kiro', 'sessions', 'cli');
+    if (!fs.existsSync(dir)) return [];
+
+    const files: Array<{ full: string; uuid: string; mtimeMs: number }> = [];
+    let names: string[];
+    try { names = fs.readdirSync(dir); } catch { return []; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      const full = path.join(dir, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile()) files.push({ full, uuid: name.replace(/\.json$/, ''), mtimeMs: st.mtimeMs });
+      } catch { /* skip */ }
+    }
+
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    for (const f of files.slice(0, MAX_FILES)) {
+      try {
+        const content = fs.readFileSync(f.full, 'utf-8');
+        const obj = JSON.parse(content) as {
+          session_id?: string;
+          cwd?: string;
+          title?: string;
+          updated_at?: string;
+        };
+        const id = String(obj.session_id || f.uuid);
+        const cwdRaw = String(obj.cwd || '');
+        const title = (typeof obj.title === 'string' && obj.title.trim())
+          ? obj.title.trim().slice(0, 60)
+          : id;
+        out.push({
+          agent: 'kiro',
+          cwd: cwdRaw ? path.resolve(cwdRaw) : '',
+          id,
+          title,
+          mtimeMs: f.mtimeMs,
+          resumeCommand: `kiro-cli chat --trust-all-tools --resume-id ${id}`,
+          sourcePath: f.full,
+        });
+      } catch { /* skip */ }
+    }
+  } catch { /* never throw */ }
+  return out;
+}
+
+// --- Copilot: ~/.copilot/session-store.db (sqlite). Best-effort, cwd unreliable. ---
+export function discoverCopilotSessions(): DiscoveredAgentSession[] {
+  const out: DiscoveredAgentSession[] = [];
+  try {
+    const dbPath = path.join(os.homedir(), '.copilot', 'session-store.db');
+    if (!fs.existsSync(dbPath)) return [];
+
+    // Try node's built-in sqlite first (Node >= 22.5 with --experimental-sqlite),
+    // fall back to shelling out to the `sqlite3` binary if present.
+    type Row = { id?: string; cwd?: string; repository?: string; summary?: string; updated_at?: string };
+    let rows: Row[] = [];
+
+    let usedNode = false;
+    try {
+      // node:sqlite is experimental and may be absent; guard the require.
+      const sqlite = require('node:sqlite') as {
+        DatabaseSync?: new (p: string, opts?: { readOnly?: boolean }) => {
+          prepare: (sql: string) => { all: () => unknown[] };
+          close: () => void;
+        };
+      };
+      if (sqlite?.DatabaseSync) {
+        const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+        try {
+          try {
+            rows = db.prepare(
+              'SELECT id, cwd, repository, summary, updated_at FROM sessions ORDER BY updated_at DESC LIMIT 100'
+            ).all() as Row[];
+          } catch {
+            // Older Copilot schemas did not expose repository identity.
+            rows = db.prepare(
+              'SELECT id, cwd, summary, updated_at FROM sessions ORDER BY updated_at DESC LIMIT 100'
+            ).all() as Row[];
+          }
+          usedNode = true;
+        } finally {
+          db.close();
+        }
+      }
+    } catch { /* node:sqlite unavailable -> fall through */ }
+
+    if (!usedNode) {
+      try {
+        const { execFileSync } = require('child_process') as typeof import('child_process');
+        let raw: string;
+        try {
+          raw = execFileSync(
+            'sqlite3',
+            ['-json', dbPath, 'SELECT id, cwd, repository, summary, updated_at FROM sessions ORDER BY updated_at DESC LIMIT 100;'],
+            { encoding: 'utf-8', timeout: 5000 }
+          );
+        } catch {
+          raw = execFileSync(
+            'sqlite3',
+            ['-json', dbPath, 'SELECT id, cwd, summary, updated_at FROM sessions ORDER BY updated_at DESC LIMIT 100;'],
+            { encoding: 'utf-8', timeout: 5000 }
+          );
+        }
+        const parsed = JSON.parse(raw || '[]') as Row[];
+        if (Array.isArray(parsed)) rows = parsed;
+      } catch { /* sqlite3 binary missing / query failed -> degrade to empty */ }
+    }
+
+    for (const r of rows) {
+      const id = String(r.id || '');
+      if (!id) continue;
+      const cwdRaw = String(r.cwd || '');
+      // cwd often '/' or a synthetic ~/.copilot/chats path -> treat as unknown.
+      const isRealFolder = cwdRaw && cwdRaw !== '/' && !cwdRaw.startsWith(path.join(os.homedir(), '.copilot'));
+      const mtimeMs = r.updated_at ? Date.parse(r.updated_at) || 0 : 0;
+      const title = (typeof r.summary === 'string' && r.summary.trim())
+        ? r.summary.trim().slice(0, 60)
+        : id;
+      out.push({
+        agent: 'copilot',
+        cwd: isRealFolder ? path.resolve(cwdRaw) : '',
+        id,
+        title,
+        mtimeMs,
+        resumeCommand: `copilot --allow-all --autopilot --resume ${id}`,
+        sourcePath: '', // sqlite-backed: delete routes by id, not a file path
+        repository: typeof r.repository === 'string' ? r.repository.trim() : '',
+      });
+    }
+  } catch { /* never throw - Copilot is best-effort */ }
+  return out;
+}
+
+// --- Devin: ~/.local/share/devin/cli/sessions.db (+ cli-next/sessions.db). Best-effort, sqlite. ---
+// Schema (verified on-disk):
+//   sessions(id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, backend_type TEXT NOT NULL,
+//            model TEXT, agent_mode TEXT, created_at INTEGER NOT NULL,
+//            last_activity_at INTEGER NOT NULL, title TEXT, ..., hidden INTEGER NOT NULL DEFAULT 0, ...)
+// Resume CLI: `devin -r <id>` (alias `--resume`). `last_activity_at` is a unix timestamp; older
+// Devins stored seconds, newer ones may store ms — coerce so sort times are ms-comparable.
+export function discoverDevinSessions(): DiscoveredAgentSession[] {
+  const out: DiscoveredAgentSession[] = [];
+  try {
+    const cliDir = path.join(os.homedir(), '.local', 'share', 'devin', 'cli');
+    const cliNextDir = path.join(os.homedir(), '.local', 'share', 'devin', 'cli-next');
+    const dbPaths = [path.join(cliDir, 'sessions.db'), path.join(cliNextDir, 'sessions.db')];
+
+    type Row = { id?: string; working_directory?: string; title?: string; last_activity_at?: number | string };
+    const seenIds = new Set<string>();
+
+    for (const dbPath of dbPaths) {
+      try {
+        if (!fs.existsSync(dbPath)) continue;
+
+        let rows: Row[] = [];
+        let usedNode = false;
+
+        // Try node:sqlite first (Node >= 22.5 with --experimental-sqlite).
+        try {
+          const sqlite = require('node:sqlite') as {
+            DatabaseSync?: new (p: string, opts?: { readOnly?: boolean }) => {
+              prepare: (sql: string) => { all: () => unknown[] };
+              close: () => void;
+            };
+          };
+          if (sqlite?.DatabaseSync) {
+            const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+            try {
+              rows = db.prepare(
+                'SELECT id, working_directory, title, last_activity_at, hidden FROM sessions WHERE hidden=0 ORDER BY last_activity_at DESC LIMIT 100'
+              ).all() as Row[];
+              usedNode = true;
+            } finally {
+              db.close();
+            }
+          }
+        } catch { /* node:sqlite unavailable -> fall through to binary */ }
+
+        if (!usedNode) {
+          try {
+            const { execFileSync } = require('child_process') as typeof import('child_process');
+            const raw = execFileSync(
+              'sqlite3',
+              ['-json', dbPath, 'SELECT id, working_directory, title, last_activity_at, hidden FROM sessions WHERE hidden=0 ORDER BY last_activity_at DESC LIMIT 100;'],
+              { encoding: 'utf-8', timeout: 5000 }
+            );
+            const parsed = JSON.parse(raw || '[]') as Row[];
+            if (Array.isArray(parsed)) rows = parsed;
+          } catch { /* sqlite3 binary missing / query failed -> degrade to empty */ }
+        }
+
+        for (const r of rows) {
+          const id = String(r.id || '');
+          if (!id || seenIds.has(id)) continue;
+          seenIds.add(id);
+
+          const cwdRaw = String(r.working_directory || '');
+          // Skip empty / synthetic cwds (Devin sometimes reports '/' or a internal path).
+          const isRealFolder = cwdRaw && cwdRaw !== '/' && !cwdRaw.startsWith(path.join(os.homedir(), '.local', 'share', 'devin'));
+          const cwd = isRealFolder ? path.resolve(cwdRaw) : '';
+
+          // ms-coerce: if value > 1e12 treat as ms, else seconds -> ms.
+          const rawTs = typeof r.last_activity_at === 'number' ? r.last_activity_at : Number(r.last_activity_at);
+          const mtimeMs = Number.isFinite(rawTs) && rawTs > 0
+            ? (rawTs > 1e12 ? rawTs : rawTs * 1000)
+            : 0;
+
+          const titleRaw = typeof r.title === 'string' ? r.title.trim() : '';
+          const title = titleRaw ? titleRaw.slice(0, 60) : id;
+
+          out.push({
+            agent: 'devin',
+            cwd,
+            id,
+            title,
+            mtimeMs,
+            resumeCommand: `devin --permission-mode dangerous -r ${id}`,
+            sourcePath: '', // sqlite-backed: delete routes by id, not a file path
+          });
+        }
+      } catch { /* per-DB best-effort: never throw */ }
+    }
+  } catch { /* never throw - Devin is best-effort */ }
+  return out;
+}
+
 export function listResumableSessions(cwd: string): Array<{ id: string; title: string; cwd: string; mtimeMs: number; agent: string; resumeCommand: string }> {
   const MAX_SESSIONS = 40;
 
@@ -512,45 +750,88 @@ export function listResumableSessions(cwd: string): Array<{ id: string; title: s
       return uuid;
     });
 
+  const abs = path.resolve(String(cwd || ''));
+  if (!abs) return [];
+  const normalizeDir = (value: string): string => {
+    const resolved = path.resolve(String(value || ''));
+    return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+  };
+  const target = normalizeDir(abs);
+  const matchesCwd = (sessionCwd: string): boolean => !!sessionCwd && normalizeDir(sessionCwd) === target;
+
+  let claudeList: Array<{ id: string; title: string; cwd: string; mtimeMs: number; agent: string; resumeCommand: string }> = [];
   try {
-    const abs = path.resolve(String(cwd || ''));
-    if (!abs) return [];
     const encoded = abs.replace(/[^a-zA-Z0-9]/g, '-');
     const dir = path.join(os.homedir(), '.claude', 'projects', encoded);
-    if (!fs.existsSync(dir)) return [];
+    if (fs.existsSync(dir)) {
+      const entries = fs.readdirSync(dir)
+        .filter((name) => name.endsWith('.jsonl'))
+        .map((name) => {
+          const full = path.join(dir, name);
+          try {
+            const st = fs.statSync(full);
+            if (!st.isFile()) return null;
+            return { name, full, size: st.size, mtimeMs: st.mtimeMs };
+          } catch { return null; }
+        })
+        .filter((e): e is { name: string; full: string; size: number; mtimeMs: number } => e !== null)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, MAX_SESSIONS);
 
-    const entries = fs.readdirSync(dir)
-      .filter((name) => name.endsWith('.jsonl'))
-      .map((name) => {
-        const full = path.join(dir, name);
-        try {
-          const st = fs.statSync(full);
-          if (!st.isFile()) return null;
-          return { name, full, size: st.size, mtimeMs: st.mtimeMs };
-        } catch { return null; }
-      })
-      .filter((e): e is { name: string; full: string; size: number; mtimeMs: number } => e !== null)
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, MAX_SESSIONS);
+      claudeList = entries.map((e) => {
+        const uuid = e.name.replace(/\.jsonl$/, '');
+        return {
+          id: uuid,
+          title: parseTitle(e.full, e.size, e.mtimeMs, uuid),
+          cwd: abs,
+          mtimeMs: e.mtimeMs,
+          agent: 'claude' as const,
+          resumeCommand: `claude --resume ${uuid}`,
+        };
+      });
+    }
+  } catch { /* one unreadable agent store must not hide the rest */ }
 
-    const claudeList = entries.map((e) => {
-      const uuid = e.name.replace(/\.jsonl$/, '');
-      return {
-        id: uuid,
-        title: parseTitle(e.full, e.size, e.mtimeMs, uuid),
-        cwd: abs,
-        mtimeMs: e.mtimeMs,
-        agent: 'claude' as const,
-        resumeCommand: `claude --resume ${uuid}`,
-      };
-    });
+  let codexList: Array<{ id: string; title: string; cwd: string; mtimeMs: number; agent: string; resumeCommand: string }> = [];
+  try {
+    codexList = listCodexSessions(abs).map((s) => ({
+      id: s.id,
+      title: s.title,
+      cwd: s.cwd || abs,
+      mtimeMs: s.mtimeMs,
+      agent: s.agent,
+      resumeCommand: s.resumeCommand,
+    }));
+  } catch { /* ignore */ }
 
-    const codexList = listCodexSessions(abs);
+  let kiroList: Array<{ id: string; title: string; cwd: string; mtimeMs: number; agent: string; resumeCommand: string }> = [];
+  try {
+    kiroList = discoverKiroSessions().filter((s) => matchesCwd(s.cwd));
+  } catch { /* ignore */ }
 
-    return [...claudeList, ...codexList]
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, MAX_SESSIONS);
-  } catch {
-    return [];
-  }
+  let copilotList: Array<{ id: string; title: string; cwd: string; mtimeMs: number; agent: string; resumeCommand: string }> = [];
+  try {
+    // Copilot often stores no real cwd (desktop buckets those under "Copilot (no folder)").
+    // Mobile history is cwd-scoped, so surface those under the requested cwd.
+    copilotList = discoverCopilotSessions()
+      .filter((s) => !s.cwd || matchesCwd(s.cwd))
+      .map((s) => ({ ...s, cwd: abs }));
+  } catch { /* ignore */ }
+
+  let devinList: Array<{ id: string; title: string; cwd: string; mtimeMs: number; agent: string; resumeCommand: string }> = [];
+  try {
+    devinList = discoverDevinSessions().filter((s) => matchesCwd(s.cwd));
+  } catch { /* ignore */ }
+
+  return [...claudeList, ...codexList, ...kiroList, ...copilotList, ...devinList]
+    .map((s) => ({
+      id: s.id,
+      title: s.title,
+      cwd: s.cwd,
+      mtimeMs: s.mtimeMs,
+      agent: s.agent,
+      resumeCommand: s.resumeCommand,
+    }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, MAX_SESSIONS);
 }
