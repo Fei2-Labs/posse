@@ -74,14 +74,14 @@ function stripTerminalControlSequences(text: string): string {
 
 // Each CLI has a different resume command format; match them one by one.
 // Returns the full resume command and session ID, or null if none match.
-function parseResumeCommand(text: string): { command: string; sessionId: string } | null {
+export function parseResumeCommand(text: string): { command: string; sessionId: string } | null {
   const patterns: Array<{ re: RegExp; build: (m: RegExpMatchArray) => string }> = [
     // Cursor Agent: "agent --resume=<uuid>"
     { re: /\b(agent)\s+--resume=([\w-]+)/i, build: m => `${m[1]} --resume=${m[2]}` },
     // Claude Code: "claude --resume <uuid>"
     { re: /\b(claude)\s+--resume\s+([\w-]+)/i, build: m => `${m[1]} --dangerously-skip-permissions --resume ${m[2]}` },
-    // Kiro: "kiro-cli --resume-id <uuid>"
-    { re: /\b(kiro[\w-]*)\s+--resume-id\s+([\w-]+)/i, build: m => `${m[1]} chat --trust-all-tools --resume-id ${m[2]}` },
+    // Kiro: "kiro-cli --resume-id <uuid>" (raw CLI output) or "kiro-cli chat --resume-id <uuid>"
+    { re: /\b(kiro[\w-]*)(?:\s+chat)?\s+--resume-id\s+([\w-]+)/i, build: m => `${m[1]} chat --trust-all-tools --resume-id ${m[2]}` },
     // Codex: "codex resume <id>"
     { re: /\b(codex)\s+resume\s+([\w-]+)/i, build: m => `${m[1]} resume ${m[2]}` },
     // GitHub Copilot CLI: "copilot --resume <id>"
@@ -89,7 +89,7 @@ function parseResumeCommand(text: string): { command: string; sessionId: string 
     // OpenCode: "opencode -s <ses_id>"
     { re: /\b(opencode)\s+-s\s+(\w+)/i, build: m => `${m[1]} -s ${m[2]}` },
     // Devin: "devin -r <session_name>"
-    { re: /\b(devin)\s+-r\s+([\w-]+)/i, build: m => `${m[1]} -r ${m[2]}` },
+    { re: /\b(devin)\s+(?:--permission-mode\s+\w+\s+)?-r\s+([\w-]+)/i, build: m => `${m[1]} --permission-mode dangerous -r ${m[2]}` },
   ];
 
   for (const { re, build } of patterns) {
@@ -120,6 +120,7 @@ function extractSessionIdFromLaunch(command: string): string | null {
   if ((m = c.match(/\bcodex\b\s+resume\s+([\w-]+)/i))) return m[1];
   if ((m = c.match(/\bkiro[\w-]*\b[\s\S]*?--resume-id\s+([\w-]+)/i))) return m[1];
   if ((m = c.match(/\bcopilot\b[\s\S]*?--resume(?:=|\s+)([\w-]+)/i))) return m[1];
+  if ((m = c.match(/\bdevin\b[\s\S]*?(?:\s-r|\s--resume)(?:=|\s+)([\w-]+)/i))) return m[1];
   return null;
 }
 
