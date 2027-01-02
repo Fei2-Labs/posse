@@ -32,6 +32,13 @@ asarUnpack:
   - "dist/main/pty-manager.js"
 
 extraResources:
+  # App icon for the runtime Tray/window (process.resourcesPath). electron-builder's
+  # `files` list does not include build/, so packaged builds cannot find the repo's
+  # build/icon.* inside app.asar.
+  - from: build/icon.png
+    to: icon.png
+  - from: build/icon.ico
+    to: icon.ico
   - from: node_modules/@xterm/xterm/css/xterm.css
     to: xterm.css
   - from: frp
