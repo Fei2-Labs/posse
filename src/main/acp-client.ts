@@ -424,6 +424,36 @@ export function isAcpEligible(presetCommand: string): boolean {
   return canonicalAcpPresetCommand(presetCommand) !== null;
 }
 
+// Session runtime preference (#129): "auto" follows the built-in allowlist above,
+// "acp" forces the structured view wherever getAcpCommand has a mapping, and
+// "pty" forces a raw terminal for any agent.
+export type AcpRuntimeChoice = 'auto' | 'acp' | 'pty';
+
+export function normalizeAcpRuntimeChoice(value: unknown): AcpRuntimeChoice {
+  return value === 'acp' || value === 'pty' ? value : 'auto';
+}
+
+// Persisted policy file. Earlier versions stored { useAcpForEligibleAgents: boolean };
+// read that legacy shape so an existing "off" setting keeps forcing PTY.
+export function parseAcpModePolicyChoice(raw: unknown): AcpRuntimeChoice {
+  if (!raw || typeof raw !== 'object') return 'auto';
+  const candidate = raw as { defaultRuntime?: unknown; useAcpForEligibleAgents?: unknown };
+  if (candidate.defaultRuntime === 'auto' || candidate.defaultRuntime === 'acp' || candidate.defaultRuntime === 'pty') {
+    return candidate.defaultRuntime;
+  }
+  if (candidate.useAcpForEligibleAgents === false) return 'pty';
+  return 'auto';
+}
+
+// Resolve whether a preset command should use ACP for the given choice.
+// Remote-connection gating stays in the IPC caller, because it is a capability limit.
+export function isAcpAvailable(presetCommand: string, choice: unknown = 'auto'): boolean {
+  const resolved = normalizeAcpRuntimeChoice(choice);
+  if (resolved === 'pty') return false;
+  if (resolved === 'acp') return getAcpCommand(presetCommand) !== null;
+  return isAcpEligible(presetCommand);
+}
+
 export function preferredFullAccessConfig(
   configOptions: SessionConfigOption[],
 ): { configId: string; value: string } | null {

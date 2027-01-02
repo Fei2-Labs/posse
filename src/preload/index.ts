@@ -29,6 +29,7 @@ type AcpClosedSessionMetadata = {
   presetCommand: string;
   resumeId: string;
   resumeCommand: string;
+  runtime?: 'acp' | 'pty';
 };
 
 contextBridge.exposeInMainWorld('posse', {
@@ -275,9 +276,10 @@ contextBridge.exposeInMainWorld('posse', {
   // #124: local Electron notification + OS-managed sound policy.
   desktopAlertsGetEnabled: () => ipcRenderer.invoke('desktop-alerts:get-enabled') as Promise<boolean>,
   desktopAlertsSetEnabled: (enabled: boolean) => ipcRenderer.invoke('desktop-alerts:set-enabled', enabled) as Promise<boolean>,
-  // ACP mode policy: when false, ACP-eligible agents open as raw PTY on desktop.
-  acpModeGet: () => ipcRenderer.invoke('acp-mode:get') as Promise<boolean>,
-  acpModeSet: (enabled: boolean) => ipcRenderer.invoke('acp-mode:set', enabled) as Promise<boolean>,
+  // Session runtime default (#129): auto follows the ACP allowlist, acp forces structured
+  // where a mapping exists, pty forces a raw terminal.
+  acpModeGet: () => ipcRenderer.invoke('acp-mode:get') as Promise<'auto' | 'acp' | 'pty'>,
+  acpModeSet: (choice: 'auto' | 'acp' | 'pty') => ipcRenderer.invoke('acp-mode:set', choice) as Promise<boolean>,
   // Get the model provider actually used by the CLI
   getCliProvider: (presetCommand: string) => ipcRenderer.invoke('cli:get-provider', presetCommand),
 
@@ -359,8 +361,8 @@ contextBridge.exposeInMainWorld('posse', {
   debugStatusLog: (line: string) => ipcRenderer.send('debug:status-log', line),
 
   // ========== ACP (Agent Client Protocol) — structured agent sessions ==========
-  acpCheck: (presetCommand: string) =>
-    ipcRenderer.invoke('acp:check', presetCommand) as Promise<boolean>,
+  acpCheck: (presetCommand: string, choice?: 'auto' | 'acp' | 'pty') =>
+    ipcRenderer.invoke('acp:check', presetCommand, choice) as Promise<boolean>,
   acpCreate: (id: string, agentLabel: string, cwd: string, providerEnv?: Record<string, string>) =>
     ipcRenderer.invoke('acp:create', id, agentLabel, cwd, providerEnv) as Promise<AcpSessionInfo>,
   acpPrompt: (id: string, content: string | ContentBlock[]) =>

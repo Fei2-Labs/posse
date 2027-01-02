@@ -1932,6 +1932,7 @@ export class AcpSessionView {
           <span class="acp-sb-agent-dot" style="background:${this.agentColor}"></span>
           <span class="acp-sb-value">${this.escapeHtml(this.agentLabel)}</span>
         </span>
+        <span class="acp-sb-runtime" title="Structured session view (ACP)" role="status">ACP</span>
         ${this.browserOwner ? '<span class="acp-sb-browser" title="This session is controlling the Posse browser" role="status">🖥️ browser</span>' : ''}
         ${configHtml}
       </div>

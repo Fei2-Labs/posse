@@ -19,6 +19,16 @@ import {
   saveConversationPreferences,
   type ConversationPreferences,
 } from './conversation-preferences';
+import {
+  closedSessionRuntimeChoice,
+  effectiveSessionRuntimeChoice,
+  normalizeSessionRuntimeChoice,
+  runtimeBadgeText,
+  runtimeBadgeTitle,
+  runtimeChoiceLabel,
+  type ResolvedSessionRuntime,
+  type SessionRuntimeChoice,
+} from './session-runtime';
 import QRCode from 'qrcode';
 import { APP_THEMES } from '../shared/app-themes';
 import {
@@ -88,6 +98,7 @@ type AcpClosedSessionMetadata = {
   presetCommand: string;
   resumeId: string;
   resumeCommand: string;
+  runtime?: 'acp' | 'pty';
 };
 
 declare global {
@@ -198,8 +209,8 @@ declare global {
       // #124: local Electron notification + OS-managed sound preference.
       desktopAlertsGetEnabled: () => Promise<boolean>;
       desktopAlertsSetEnabled: (enabled: boolean) => Promise<boolean>;
-      acpModeGet: () => Promise<boolean>;
-      acpModeSet: (enabled: boolean) => Promise<boolean>;
+      acpModeGet: () => Promise<'auto' | 'acp' | 'pty'>;
+      acpModeSet: (choice: 'auto' | 'acp' | 'pty') => Promise<boolean>;
       getCliProvider: (presetCommand: string) => Promise<string | null>;
       // Claude provider config
       claudeProvidersList: () => Promise<Array<{ id: string; name: string; baseUrl: string; apiKey: string; model?: string }>>;
@@ -213,11 +224,11 @@ declare global {
       // can suppress local desktop alerts when a focused Posse window shows it.
       notifySelectedSession: (identity: string | null) => void;
       // Closed sessions
-      closedSessionsList: () => Promise<Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number }>>;
-      closedSessionsRemove: (id: string) => Promise<Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number }>>;
-      closedSessionsRename: (id: string, title: string) => Promise<Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number }>>;
-      closedSessionsClear: () => Promise<Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number }>>;
-      onClosedSessionsUpdate: (cb: (sessions: Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number }>) => void) => void;
+      closedSessionsList: () => Promise<Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number; runtime?: 'acp' | 'pty' }>>;
+      closedSessionsRemove: (id: string) => Promise<Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number; runtime?: 'acp' | 'pty' }>>;
+      closedSessionsRename: (id: string, title: string) => Promise<Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number; runtime?: 'acp' | 'pty' }>>;
+      closedSessionsClear: () => Promise<Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number; runtime?: 'acp' | 'pty' }>>;
+      onClosedSessionsUpdate: (cb: (sessions: Array<{ id: string; title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; displayName: string; closedAt: number; runtime?: 'acp' | 'pty' }>) => void) => void;
       onCloseCurrentSession: (cb: () => void) => void;
       // Connections (remote host add/switch)
       connectionsList: () => Promise<Array<{ id: string; label: string; kind: 'local' | 'remote'; active: boolean }>>;
@@ -234,7 +245,7 @@ declare global {
       debugStatusEnabled: () => Promise<boolean>;
       debugStatusLog: (line: string) => void;
       // ACP (Agent Client Protocol)
-      acpCheck: (presetCommand: string) => Promise<boolean>;
+      acpCheck: (presetCommand: string, choice?: 'auto' | 'acp' | 'pty') => Promise<boolean>;
       acpCreate: (id: string, agentLabel: string, cwd: string, providerEnv?: Record<string, string>) => Promise<AcpSessionInfo>;
       acpPrompt: (id: string, content: string | ContentBlock[]) => Promise<boolean>;
       acpCancel: (id: string) => Promise<boolean>;
@@ -258,11 +269,14 @@ let currentCwd = savedCwd;
 let lastPreset = localStorage.getItem('posse_preset') || '';
 let conversationPreferences = loadConversationPreferences();
 
-// ACP mode policy (server-side persisted). When false, ACP-eligible agents open as raw PTY
-// terminals on desktop. Loaded at startup; refreshed when the Settings toggle changes.
+// Session runtime default (#129, server-side persisted): auto follows the ACP allowlist,
+// acp forces structured view where a mapping exists, pty forces a raw terminal.
+// Loaded at startup; refreshed when the Settings control changes.
 // Mobile always uses ACP for eligible agents regardless of this setting.
-let useAcpForEligibleAgents = true;
-void window.posse.acpModeGet().then((v) => { useAcpForEligibleAgents = v; }).catch(() => { /* default true */ });
+let defaultSessionRuntime: SessionRuntimeChoice = 'auto';
+void window.posse.acpModeGet().then((v) => {
+  defaultSessionRuntime = normalizeSessionRuntimeChoice(v);
+}).catch(() => { /* default auto */ });
 // One-time cleanup: remove the stale legacy Loop config from previous versions.
 const LEGACY_LOOP_STORAGE_KEY = ['posse', 'auto', 'continue'].join('_');
 try { localStorage.removeItem(LEGACY_LOOP_STORAGE_KEY); } catch { /* ignore */ }
@@ -396,6 +410,7 @@ interface ClosedSessionInfo {
   resumeCommand: string;
   displayName: string;
   closedAt: number;
+  runtime?: 'acp' | 'pty';
 }
 let closedSessions: ClosedSessionInfo[] = [];
 let closedSessionsCollapsed = false;
@@ -3525,8 +3540,25 @@ function updateEmptyState(): void {
   emptyState.style.display = hasContent ? 'none' : 'flex';
 }
 
+// Keep the workspace bar's runtime badge in sync with the active session (#129).
+function updateActiveRuntimeBadge(activeId: string | null): void {
+  const badge = document.getElementById('active-runtime-badge');
+  if (!badge) return;
+  if (!activeId || activeChatId) {
+    badge.hidden = true;
+    badge.textContent = '';
+    return;
+  }
+  const runtime: ResolvedSessionRuntime = acpSessionIds.has(activeId) ? 'acp' : 'pty';
+  badge.hidden = false;
+  badge.textContent = runtimeBadgeText(runtime);
+  badge.title = runtimeBadgeTitle(runtime);
+  badge.className = `active-runtime-badge active-runtime-badge-${runtime}`;
+}
+
 function updateSessionTitleBar(): void {
   const activeId = activeAcpId || termManager.getActiveId();
+  updateActiveRuntimeBadge(activeChatId ? null : activeId);
   if (activeId) {
     const cwd = sessionCwds.get(activeId) || '';
     // Top of the left file tree: show the last directory name
@@ -4338,6 +4370,12 @@ function buildLiveSessionRow(id: string, activeId: string | null): HTMLElement {
   titleSpan.className = 'nav-session-title';
   titleSpan.textContent = title || 'Terminal';
 
+  const liveRuntime: ResolvedSessionRuntime = acpSessionIds.has(id) ? 'acp' : 'pty';
+  const runtimeBadge = document.createElement('span');
+  runtimeBadge.className = `nav-session-runtime nav-session-runtime-${liveRuntime}`;
+  runtimeBadge.textContent = runtimeBadgeText(liveRuntime);
+  runtimeBadge.title = runtimeBadgeTitle(liveRuntime);
+
   const timeSpan = document.createElement('span');
   timeSpan.className = 'nav-session-time';
   timeSpan.textContent = relativeTimeShort(sessionUpdateTimes.get(id) || Date.now());
@@ -4362,6 +4400,7 @@ function buildLiveSessionRow(id: string, activeId: string | null): HTMLElement {
 
   item.appendChild(dot);
   item.appendChild(titleSpan);
+  item.appendChild(runtimeBadge);
   item.appendChild(timeSpan);
   // Context-usage chip: only when an agent emitted a parseable context line (Claude, Devin).
   // Codex/Copilot/Kiro emit none → no chip. Color: green < 60%, amber 60–85%, red > 85%.
@@ -4405,6 +4444,14 @@ function buildClosedSessionRow(cs: ClosedSessionInfo): HTMLElement {
   titleSpan.textContent = cs.title || 'Session';
   titleSpan.style.opacity = cs.title ? '1' : '0.6';
 
+  let runtimeBadge: HTMLElement | null = null;
+  if (cs.runtime === 'acp' || cs.runtime === 'pty') {
+    runtimeBadge = document.createElement('span');
+    runtimeBadge.className = `nav-session-runtime nav-session-runtime-${cs.runtime}`;
+    runtimeBadge.textContent = runtimeBadgeText(cs.runtime);
+    runtimeBadge.title = `Saved runtime: ${runtimeBadgeTitle(cs.runtime)}`;
+  }
+
   const timeSpan = document.createElement('span');
   timeSpan.className = 'nav-session-time';
   timeSpan.textContent = relativeTimeShort(cs.closedAt);
@@ -4431,6 +4478,7 @@ function buildClosedSessionRow(cs: ClosedSessionInfo): HTMLElement {
 
   item.appendChild(dot);
   item.appendChild(titleSpan);
+  if (runtimeBadge) item.appendChild(runtimeBadge);
   item.appendChild(timeSpan);
   item.appendChild(makeSessionPinButton(pinKey));
   item.appendChild(editBtn);
@@ -5662,20 +5710,86 @@ function getAgentPickerOptions(): Array<{ label: string; command: string }> {
   return opts;
 }
 
-function showAgentPicker(e: MouseEvent, projPath: string): void {
+async function showAgentPicker(e: MouseEvent, projPath: string): Promise<void> {
   dismissNavMenus();
   const menu = document.createElement('div');
-  menu.className = 'term-context-menu nav-popup-menu';
-  for (const opt of getAgentPickerOptions()) {
+  menu.className = 'term-context-menu nav-popup-menu agent-picker-menu';
+  const options = getAgentPickerOptions();
+  // Forcing ACP is offered only where getAcpCommand has a mapping (the main process
+  // answers this through acp:check with choice 'acp') and never on remote connections.
+  const canForcePerOption = await Promise.all(options.map(async (opt) => {
+    if (!opt.command || activeConnectionIsRemote) return false;
+    try { return await window.posse.acpCheck(opt.command, 'acp'); } catch { return false; }
+  }));
+
+  let runtimeMode: SessionRuntimeChoice = 'auto';
+  const items: Array<{ opt: { label: string; command: string }; el: HTMLDivElement; canForce: boolean }> = [];
+  const syncItems = (): void => {
+    for (const it of items) {
+      const unavailable = runtimeMode === 'acp' && !it.canForce;
+      it.el.classList.toggle('disabled', unavailable);
+      it.el.setAttribute('aria-disabled', unavailable ? 'true' : 'false');
+      it.el.title = unavailable ? `${it.opt.label} cannot run in ACP — no ACP command mapping` : '';
+    }
+  };
+
+  const runtimePicker = document.createElement('div');
+  runtimePicker.className = 'agent-picker-runtime';
+  const runtimeLabel = document.createElement('span');
+  runtimeLabel.className = 'agent-picker-runtime-label';
+  runtimeLabel.textContent = 'Session runtime';
+  runtimePicker.appendChild(runtimeLabel);
+  const modes = document.createElement('div');
+  modes.className = 'segmented agent-picker-modes';
+  for (const choice of ['auto', 'acp', 'pty'] as SessionRuntimeChoice[]) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'segmented-btn' + (choice === 'auto' ? ' active' : '');
+    btn.dataset.runtime = choice;
+    btn.textContent = choice === 'acp' ? 'ACP' : choice === 'pty' ? 'PTY' : 'Auto';
+    if (choice === 'acp') {
+      btn.disabled = activeConnectionIsRemote;
+      btn.title = activeConnectionIsRemote
+        ? 'ACP is unavailable on remote connections'
+        : 'Structured view (ACP) — offered only for agents with an ACP mapping';
+    } else if (choice === 'auto') {
+      btn.title = `Follow the Settings default (currently ${runtimeChoiceLabel(defaultSessionRuntime)})`;
+    } else {
+      btn.title = 'Raw terminal (PTY) for any agent';
+    }
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (btn.disabled) return;
+      runtimeMode = choice;
+      modes.querySelectorAll('.segmented-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      syncItems();
+    });
+    modes.appendChild(btn);
+  }
+  runtimePicker.appendChild(modes);
+  menu.appendChild(runtimePicker);
+
+  for (let i = 0; i < options.length; i++) {
+    const opt = options[i];
     const el = document.createElement('div');
     el.className = 'term-context-item';
     el.textContent = opt.label;
+    const item = { opt, el, canForce: canForcePerOption[i] };
+    items.push(item);
     el.addEventListener('click', () => {
+      if (runtimeMode === 'acp' && !item.canForce) return;
       menu.remove();
-      void createSessionInProject(projPath, opt.command);
+      void createSessionInProject(projPath, opt.command, runtimeMode);
     });
     menu.appendChild(el);
   }
+  if (activeConnectionIsRemote) {
+    const hint = document.createElement('div');
+    hint.className = 'agent-picker-hint';
+    hint.textContent = 'Remote connections always use Terminal (PTY).';
+    menu.appendChild(hint);
+  }
+  syncItems();
   positionNavMenu(menu, e);
 }
 
@@ -5689,13 +5803,35 @@ function positionNavMenu(menu: HTMLElement, e: MouseEvent): void {
   setTimeout(() => document.addEventListener('mousedown', dismiss), 0);
 }
 
+// Resolve the runtime for a new or resumed session (#129): a per-session override wins
+// unless it is "auto", which follows the Settings default. Remote connections always
+// use PTY (ACP is local-only), and the main process gates the allowlist/mapping check.
+async function resolveSessionRuntime(
+  presetCommand: string,
+  override: SessionRuntimeChoice = 'auto',
+): Promise<ResolvedSessionRuntime> {
+  if (activeConnectionIsRemote) return 'pty';
+  const effective = effectiveSessionRuntimeChoice(override, defaultSessionRuntime);
+  if (effective === 'pty') return 'pty';
+  try {
+    const eligible = await window.posse.acpCheck(presetCommand, effective);
+    return eligible ? 'acp' : 'pty';
+  } catch {
+    return 'pty';
+  }
+}
+
 // Create a new terminal in a project's cwd with the given preset command (mirrors createSession bookkeeping)
-async function createSessionInProject(cwd: string, presetCommand: string): Promise<void> {
+async function createSessionInProject(
+  cwd: string,
+  presetCommand: string,
+  runtimeChoice: SessionRuntimeChoice = 'auto',
+): Promise<void> {
   if (!cwd) return;
   addRecentCwd(cwd);
 
-  // Check if this agent supports ACP (structured session view) and the user hasn't disabled it
-  const isAcp = useAcpForEligibleAgents && await window.posse.acpCheck(presetCommand);
+  // PER-SESSION runtime override (#129), layered in front of acp:check.
+  const isAcp = (await resolveSessionRuntime(presetCommand, runtimeChoice)) === 'acp';
 
   if (isAcp) {
     // Create an ACP session instead of a PTY session
@@ -5766,6 +5902,8 @@ async function createSessionInProject(cwd: string, presetCommand: string): Promi
   ptyPresetCommands.set(result.id, presetCommand);
   const now = Date.now();
   attachPtySession(result, now);
+  // Show the new raw terminal even when an ACP session was the active view (#129).
+  switchToTerminal();
 
   // Custom preset: override the backend fallback with the user-defined name
   const customPreset = getCustomPresets().find(p =>
@@ -5936,15 +6074,13 @@ async function tryResumeViaAcp(
   acpSessionId: string,
   displayName: string,
   title?: string,
-  restore?: { activate?: boolean; createdAt?: number; updatedAt?: number },
+  restore?: { activate?: boolean; createdAt?: number; updatedAt?: number; runtimeChoice?: SessionRuntimeChoice },
 ): Promise<boolean> {
   // Only local connections support ACP
   if (activeConnectionIsRemote) return false;
-  // Respect the user's ACP/PTY preference — when disabled, never resume via ACP
-  if (!useAcpForEligibleAgents) return false;
-  // Check if the preset command is ACP-eligible
-  const isAcp = await window.posse.acpCheck(presetCommand);
-  if (!isAcp) return false;
+  // Resolve the session's saved runtime choice (or Settings default for legacy records)
+  const resolved = await resolveSessionRuntime(presetCommand, restore?.runtimeChoice ?? 'auto');
+  if (resolved !== 'acp') return false;
 
   const acpId = `acp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   // Derive agent label
@@ -6094,7 +6230,14 @@ async function restoreClosedSession(cs: ClosedSessionInfo): Promise<void> {
   // Try ACP session/load for ACP-eligible agents with a resume id
   if (hasResume && cs.resumeId && cs.presetCommand) {
     const presetForAcp = cs.presetCommand;
-    const resumedViaAcp = await tryResumeViaAcp(cwd, presetForAcp, cs.resumeId, cs.displayName, cs.title);
+    const resumedViaAcp = await tryResumeViaAcp(
+      cwd,
+      presetForAcp,
+      cs.resumeId,
+      cs.displayName,
+      cs.title,
+      { runtimeChoice: closedSessionRuntimeChoice(cs.runtime) },
+    );
     if (resumedViaAcp) {
       // Remove from the closed list — ACP took over
       try { closedSessions = await window.posse.closedSessionsRemove(cs.id); } catch { /* ignore */ }
@@ -6143,6 +6286,8 @@ async function restoreClosedSession(cs: ClosedSessionInfo): Promise<void> {
   const restoredDisplayName =
     cs.displayName || result.displayName || command || cs.resumeCommand || cs.presetCommand || '';
   attachPtySession({ ...result, title: isMeaningfulTitle(cs.title) ? cs.title : result.title, displayName: restoredDisplayName }, now);
+  // Resume into the terminal view rather than leaving a stale ACP view visible.
+  switchToTerminal();
   // Record the correlation so a future click on this same conversation dedups to this live PTY.
   if (cs.resumeId) { sessionAgentId.set(result.id, cs.resumeId); sessionResumeId.set(result.id, cs.resumeId); }
   // For a true resume, lock the known-good title on the daemon so its title-ai cannot
@@ -6245,6 +6390,8 @@ async function resumeAgentSession(s: ClaudeHistorySession): Promise<void> {
   // name) / s.agent if the spawned displayName is missing, before runtime provider detection.
   const resumedDisplayName = result.displayName || s.resumeCommand || s.agent || '';
   attachPtySession({ ...result, title: isMeaningfulTitle(s.title) ? s.title : result.title, displayName: resumedDisplayName }, now);
+  // Resume into the terminal view rather than leaving a stale ACP view visible.
+  switchToTerminal();
   // Record the correlation immediately (we launched via a resume command for s.id) so a second
   // click focuses this session and the history row dedups right away.
   sessionAgentId.set(result.id, s.id);
@@ -6637,6 +6784,7 @@ function acpClosedSessionMetadata(id: string): AcpClosedSessionMetadata | undefi
     presetCommand,
     resumeId,
     resumeCommand: '',
+    runtime: 'acp',
   };
 }
 
@@ -7730,6 +7878,8 @@ async function restoreActiveAcpSessions(): Promise<void> {
           activate: saved === target,
           createdAt: saved.createdAt,
           updatedAt: saved.updatedAt,
+          // A persisted active ACP session restores as ACP regardless of the current default.
+          runtimeChoice: 'acp',
         },
       );
       if (restored) survivors.push(saved);
@@ -8594,9 +8744,9 @@ async function openSettingsDialog(): Promise<void> {
   let desktopAlertsEnabled = true;
   try { desktopAlertsEnabled = await window.posse.desktopAlertsGetEnabled(); }
   catch { /* Settings remains usable even if the policy read fails. */ }
-  // ACP mode policy (server-side persisted). Default ON.
-  let acpModeEnabled = true;
-  try { acpModeEnabled = await window.posse.acpModeGet(); }
+  // Session runtime default (server-side persisted). Default auto.
+  let sessionRuntimeDefault: SessionRuntimeChoice = 'auto';
+  try { sessionRuntimeDefault = normalizeSessionRuntimeChoice(await window.posse.acpModeGet()); }
   catch { /* Settings remains usable even if the policy read fails. */ }
   // The async policy read may have raced another Settings open.
   if (document.getElementById('app-settings-overlay')) return;
@@ -8646,16 +8796,19 @@ async function openSettingsDialog(): Promise<void> {
       <section class="settings-section" aria-labelledby="settings-agent-sessions-title">
         <div class="settings-section__heading">
           <h3 id="settings-agent-sessions-title">Agent sessions</h3>
-          <p>Choose how supported agents (Claude, Codex, Copilot, Kiro, OpenCode) open.</p>
+          <p>Choose the default runtime for new and resumed sessions. Each session can override it from the agent picker.</p>
         </div>
-        <label class="settings-toggle">
+        <div class="settings-toggle settings-runtime-row">
           <span class="settings-toggle__copy">
-            <span class="settings-toggle__title">Use structured ACP view</span>
-            <span class="settings-toggle__description">When on, supported agents open in the structured session view. Turn off to always open them as raw terminals.</span>
+            <span class="settings-toggle__title">Default session runtime</span>
+            <span class="settings-toggle__description">Auto follows the built-in ACP allowlist. Structured forces the ACP view where an ACP command mapping exists. Terminal forces a raw terminal for any agent. Remote connections always use Terminal.</span>
           </span>
-          <input type="checkbox" data-setting="use-acp" ${acpModeEnabled ? 'checked' : ''}>
-          <span class="settings-toggle__control" aria-hidden="true"></span>
-        </label>
+          <select class="settings-select" data-setting="runtime-default" aria-label="Default session runtime">
+            <option value="auto" ${sessionRuntimeDefault === 'auto' ? 'selected' : ''}>Auto</option>
+            <option value="acp" ${sessionRuntimeDefault === 'acp' ? 'selected' : ''}>Structured (ACP)</option>
+            <option value="pty" ${sessionRuntimeDefault === 'pty' ? 'selected' : ''}>Terminal (PTY)</option>
+          </select>
+        </div>
       </section>
       <section class="settings-section" aria-labelledby="settings-notifications-title">
         <div class="settings-section__heading">
@@ -8679,7 +8832,7 @@ async function openSettingsDialog(): Promise<void> {
   const closeButton = dialog.querySelector<HTMLButtonElement>('.settings-dialog__close');
   const thoughtInput = dialog.querySelector<HTMLInputElement>('[data-setting="thoughts"]');
   const toolInput = dialog.querySelector<HTMLInputElement>('[data-setting="tools"]');
-  const useAcpInput = dialog.querySelector<HTMLInputElement>('[data-setting="use-acp"]');
+  const runtimeDefaultSelect = dialog.querySelector<HTMLSelectElement>('[data-setting="runtime-default"]');
   const desktopAlertsInput = dialog.querySelector<HTMLInputElement>('[data-setting="desktop-alerts"]');
 
   const cleanup = (): void => {
@@ -8703,13 +8856,14 @@ async function openSettingsDialog(): Promise<void> {
       expandToolsByDefault: toolInput.checked,
     });
   });
-  useAcpInput?.addEventListener('change', async () => {
-    const requested = useAcpInput.checked;
+  runtimeDefaultSelect?.addEventListener('change', async () => {
+    const requested = normalizeSessionRuntimeChoice(runtimeDefaultSelect.value);
+    const previous = defaultSessionRuntime;
     const saved = await window.posse.acpModeSet(requested);
     if (saved) {
-      useAcpForEligibleAgents = requested;
+      defaultSessionRuntime = requested;
     } else {
-      useAcpInput.checked = !requested;
+      runtimeDefaultSelect.value = previous;
     }
   });
   desktopAlertsInput?.addEventListener('change', async () => {
