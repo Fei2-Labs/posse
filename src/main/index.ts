@@ -18,6 +18,7 @@ import {
 } from './git-project-root';
 import { checkPathsPresence } from './path-presence';
 import { loadOrCreatePtyDaemonConfig } from './pty-daemon-config';
+import { getAppIconCandidatePaths, resolveAppIconPath, shouldResizeTrayIcon } from './app-icon';
 import { loadSubscriptionToken, saveSubscriptionToken, clearSubscriptionToken, subscriptionTokenStatus } from './subscription-token';
 import { AIConfigManager } from './ai-config';
 import { startRemoteServer, setAppVersionProvider, pushRawDataToRemote, sendRemotePush, addRemoteRecentCwd, getTailscaleInfo, type RemoteConnectionStatus } from './remote-server';
@@ -72,6 +73,12 @@ registerProjectPreviewScheme();
 // macOS: set regular app mode so it appears in the Dock and Command+Tab switcher
 if (process.platform === 'darwin') {
   app.setActivationPolicy('regular');
+}
+
+// Windows: match electron-builder's appId (electron-builder.yml) so the process,
+// taskbar and notifications share the installer shortcut's AppUserModelID.
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.posse.app');
 }
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -1184,6 +1191,7 @@ let cloudflaredManager: CloudflaredManager | null = null;
 let cachedRemoteServerInfo: RemoteServerInfoWithTunnel | null = null;
 let tray: Tray | null = null;
 let currentAppIcon: Electron.NativeImage | undefined;
+let currentAppIconPath: string | undefined;
 
 type RemoteServerInfoWithTunnel = RemoteConnectionStatus & {
   publicUrl?: string;
@@ -1233,6 +1241,7 @@ function getTerminalClientUrl(): string {
 function createTrayIcon(): Electron.NativeImage {
   const icon = currentAppIcon || nativeImage.createEmpty();
   if (icon.isEmpty()) return icon;
+  if (!shouldResizeTrayIcon(process.platform, currentAppIconPath)) return icon;
   const resizedIcon = icon.resize({ width: 16, height: 16 });
   resizedIcon.setTemplateImage(process.platform === 'darwin');
   return resizedIcon;
@@ -1283,20 +1292,22 @@ function updateRemoteTrayStatus(status: RemoteConnectionStatus): void {
 }
 
 function loadAppIcon(): Electron.NativeImage | undefined {
-  // macOS uses .icns when packaged, .png in dev mode
-  const candidates = [
-    path.join(__dirname, '../../build/icon.png'),
-    path.join(__dirname, '../../build/icon.icns'),
-    path.join(app.getAppPath(), 'build', 'icon.png'),
-    path.join(app.getAppPath(), 'build', 'icon.icns'),
-  ];
-  for (const iconPath of candidates) {
-    try {
-      if (!fs.existsSync(iconPath)) continue;
-      const icon = nativeImage.createFromPath(iconPath);
-      if (!icon.isEmpty()) return icon;
-    } catch { /* next */ }
-  }
+  const candidates = getAppIconCandidatePaths({
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath(),
+    dirname: __dirname,
+  });
+  const iconPath = resolveAppIconPath(candidates, (candidate) => fs.existsSync(candidate));
+  if (!iconPath) return undefined;
+  try {
+    const icon = nativeImage.createFromPath(iconPath);
+    if (!icon.isEmpty()) {
+      currentAppIconPath = iconPath;
+      return icon;
+    }
+  } catch { /* no usable icon */ }
   return undefined;
 }
 
