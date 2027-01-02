@@ -14,6 +14,27 @@ import { join } from 'node:path';
 import { browserSecurityState, normalizeBrowserUrl } from './browser-url';
 import { scaleAndClampBrowserBounds, type BrowserRawBounds } from './browser-geometry';
 import {
+  BrowserTabStore,
+  closeTabWarning,
+  type BrowserTabState,
+  type BrowserTabsSnapshot,
+  type CloseTabWarning,
+  type TabPatch,
+} from './browser-tab-model';
+import {
+  BrowserHistoryStore,
+  historyForAgent,
+  type BrowserHistoryEntry,
+  type BrowserHistoryInput,
+  type BrowserHistoryTimeRange,
+} from './browser-history';
+import {
+  BROWSER_PROFILES,
+  historyFilePath,
+  resolveBrowserProfile,
+  type BrowserProfile,
+} from './browser-profiles';
+import {
   getRbwLogin,
   getRbwTotp,
   listRbwCredentials,
@@ -22,15 +43,18 @@ import {
   type CredentialCandidate,
 } from './browser-credentials';
 
-const BROWSER_PARTITION = 'persist:posse-browser-default';
+// Default persistent profile partition: persist:posse-browser-default
+const BROWSER_PARTITION = BROWSER_PROFILES[0].partition;
 const EMPTY_URL = 'about:blank';
 const ALLOWED_PERMISSIONS = new Set(['media', 'geolocation', 'notifications']);
 
 export type EmbeddedBrowserBounds = BrowserRawBounds;
 
 export type EmbeddedBrowserState = {
+  tabId?: string;
   url: string;
   title: string;
+  faviconUrl?: string;
   isLoading: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
@@ -78,6 +102,37 @@ export type BrowserAgentState = {
   canGoForward: boolean;
   security: 'secure' | 'local' | 'insecure' | 'neutral';
 };
+
+export type BrowserAgentTabSummary = {
+  id: string;
+  url: string;
+  title: string;
+  profileId: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  security: 'secure' | 'local' | 'insecure' | 'neutral';
+  isPopup: boolean;
+  openerTabId?: string;
+  agentControlled: boolean;
+};
+
+export type BrowserAgentTargetState = BrowserAgentState & {
+  tabId: string;
+  activeTabId: string | null;
+  agentControlledTabId: string | null;
+  tabs: BrowserAgentTabSummary[];
+};
+
+export type BrowserCloseTabResult = {
+  ok: boolean;
+  /** Present when the tab needs user confirmation before closing. */
+  confirm?: CloseTabWarning;
+  error?: string;
+};
+
+export type BrowserTabsState = BrowserTabsSnapshot;
+export type { BrowserTabState, BrowserHistoryEntry };
 
 export type BrowserAgentClick = {
   x: number;
@@ -458,9 +513,9 @@ function buildChatgptReplyScript(selector: ChatGptSelectorEntry): string {
   })()`;
 }
 
-function browserWebPreferences() {
+function browserWebPreferences(partition: string = BROWSER_PARTITION) {
   return {
-    partition: BROWSER_PARTITION,
+    partition,
     nodeIntegration: false,
     nodeIntegrationInWorker: false,
     nodeIntegrationInSubFrames: false,
@@ -473,6 +528,33 @@ function browserWebPreferences() {
   } as const;
 }
 
+// Detects any visibly filled form control so closing a tab with an active form can warn.
+function buildActiveFormScript(): string {
+  return `(() => {
+    const visible = (node) => {
+      if (!(node instanceof HTMLElement)) return false;
+      if (node.hidden) return false;
+      const style = window.getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const inputs = Array.from(document.querySelectorAll('input, textarea, select')).filter(visible);
+    for (const node of inputs) {
+      if (node instanceof HTMLInputElement) {
+        const type = (node.type || 'text').toLowerCase();
+        if (['hidden', 'submit', 'button', 'reset', 'checkbox', 'radio', 'file', 'image'].includes(type)) continue;
+        if (node.value && node.value.trim()) return true;
+      } else if (node instanceof HTMLTextAreaElement) {
+        if (node.value && node.value.trim()) return true;
+      } else if (node instanceof HTMLSelectElement) {
+        if (node.selectedIndex > 0) return true;
+      }
+    }
+    return false;
+  })()`;
+}
+
 function originFor(contents: WebContents): string {
   try { return normalizedOrigin(contents.getURL()); }
   catch { return 'Unknown origin'; }
@@ -483,42 +565,302 @@ function normalizedOrigin(value: string): string {
   catch { return value; }
 }
 
+type TabRecord = {
+  id: string;
+  profileId: string;
+  view: WebContentsView;
+};
+
 export class EmbeddedBrowserController {
   private readonly owner: BrowserWindow;
   private readonly ownerContentsId: number;
   private readonly manager: EmbeddedBrowserManager;
-  private readonly view: WebContentsView;
-  private readonly popups = new Set<BrowserWindow>();
+  private tabs = new BrowserTabStore();
+  private readonly tabRecords = new Map<string, TabRecord>();
+  private readonly tabIdByContentsId = new Map<number, string>();
+  private readonly historyEntryByTab = new Map<string, string>();
+  private readonly popups = new Set<WebContentsView>();
   private readonly credentialTokens = new Map<string, CredentialToken>();
-  private isAttached = false;
+  private attachedTabId: string | null = null;
   private rawBounds: EmbeddedBrowserBounds | null = null;
-  private state: EmbeddedBrowserState = {
-    url: '',
-    title: 'Browser',
-    isLoading: false,
-    canGoBack: false,
-    canGoForward: false,
-    security: 'neutral',
-  };
+  private destroyed = false;
 
   constructor(owner: BrowserWindow, manager: EmbeddedBrowserManager) {
     this.owner = owner;
     this.ownerContentsId = owner.webContents.id;
     this.manager = manager;
-    this.view = new WebContentsView({ webPreferences: browserWebPreferences() });
-    this.view.setBackgroundColor('#ffffff');
-    this.manager.registerBrowserContents(this.view.webContents, this);
-    this.bindEvents();
+    this.createTab({ profileId: 'default', title: 'New Tab' });
+    this.owner.webContents.on('zoom-changed', () => this.applyRawBounds());
   }
 
   ownerId(): number { return this.ownerContentsId; }
-  contentsId(): number { return this.view.webContents.id; }
+  contentsId(): number {
+    const record = this.activeRecord();
+    return record ? record.view.webContents.id : -1;
+  }
   // For the agent backend to pick a live, visible browser to drive.
   isOwnerVisible(): boolean {
     return !this.owner.isDestroyed() && this.owner.isVisible();
   }
 
-  currentState(): EmbeddedBrowserState { return { ...this.state }; }
+  // Active tab's view. Most single-tab operations below target this view.
+  private get view(): WebContentsView {
+    const record = this.activeRecord() ?? this.tabRecords.values().next().value as TabRecord | undefined;
+    if (!record) throw new Error('Browser has no open tab.');
+    return record.view;
+  }
+
+  private activeRecord(): TabRecord | null {
+    const id = this.tabs.activeTabId();
+    return id ? this.tabRecords.get(id) ?? null : null;
+  }
+
+  private createView(profile: BrowserProfile): WebContentsView {
+    const view = profile.id === 'default'
+      ? new WebContentsView({ webPreferences: browserWebPreferences() })
+      : new WebContentsView({ webPreferences: browserWebPreferences(profile.partition) });
+    view.setBackgroundColor('#ffffff');
+    return view;
+  }
+
+  private attachRecord(state: BrowserTabState, profile: BrowserProfile): TabRecord {
+    const view = this.createView(profile);
+    const record: TabRecord = { id: state.id, profileId: profile.id, view };
+    this.tabRecords.set(state.id, record);
+    this.tabIdByContentsId.set(view.webContents.id, state.id);
+    this.manager.registerBrowserContents(view.webContents, this);
+    this.bindTabEvents(record);
+    return record;
+  }
+
+  private afterTabsChanged(): void {
+    this.applyRawBounds();
+    this.emitTabs();
+    this.emitActiveState();
+  }
+
+  private emitTabs(): void {
+    if (this.destroyed || this.owner.isDestroyed()) return;
+    this.owner.webContents.send('browser:tabs', this.tabs.snapshot());
+  }
+
+  private emitActiveState(): void {
+    if (this.destroyed || this.owner.isDestroyed()) return;
+    this.owner.webContents.send('browser:state', this.currentState());
+  }
+
+  currentState(): EmbeddedBrowserState {
+    const tab = this.tabs.active();
+    if (!tab) {
+      return { url: '', title: 'Browser', isLoading: false, canGoBack: false, canGoForward: false, security: 'neutral' };
+    }
+    return {
+      tabId: tab.id,
+      url: tab.url,
+      title: tab.title,
+      faviconUrl: tab.faviconUrl,
+      isLoading: tab.isLoading,
+      canGoBack: tab.canGoBack,
+      canGoForward: tab.canGoForward,
+      security: tab.security,
+      error: tab.error,
+    };
+  }
+
+  tabsSnapshot(): BrowserTabsState { return this.tabs.snapshot(); }
+
+  /** Open a new tab. Blank tabs need no URL; http/https input uses the same validator as navigate. */
+  createTab(input: {
+    url?: string;
+    title?: string;
+    faviconUrl?: string;
+    profileId?: string;
+    openerTabId?: string;
+    isPopup?: boolean;
+    activate?: boolean;
+  }): BrowserTabState {
+    const profile = resolveBrowserProfile(input.profileId);
+    let normalizedUrl = '';
+    if (input.url && input.url !== EMPTY_URL) {
+      const normalized = normalizeBrowserUrl(input.url);
+      normalizedUrl = normalized.ok ? normalized.url : (/^https?:\/\//i.test(input.url) ? input.url : '');
+    }
+    const state = this.tabs.open({
+      url: normalizedUrl,
+      title: input.title || 'New Tab',
+      faviconUrl: input.faviconUrl,
+      profileId: profile.id,
+      openerTabId: input.openerTabId,
+      isPopup: input.isPopup,
+      activate: input.activate,
+    });
+    const record = this.attachRecord(state, profile);
+    if (normalizedUrl) {
+      record.view.webContents.loadURL(normalizedUrl).catch((error) => {
+        const message = error instanceof Error ? error.message : 'The page failed to load.';
+        this.patchTab(state.id, { isLoading: false, error: message });
+      });
+    }
+    this.afterTabsChanged();
+    return state;
+  }
+
+  activateTab(tabId: string): boolean {
+    if (!this.tabRecords.has(tabId)) return false;
+    if (this.tabs.activeTabId() === tabId) return true;
+    this.invalidateCredentialTokens();
+    this.tabs.activate(tabId);
+    this.applyRawBounds();
+    this.emitTabs();
+    this.emitActiveState();
+    return true;
+  }
+
+  reorderTab(tabId: string, toIndex: number): boolean {
+    const moved = this.tabs.move(tabId, toIndex);
+    if (moved) this.emitTabs();
+    return moved;
+  }
+
+  duplicateTab(tabId: string): BrowserTabState | null {
+    const state = this.tabs.duplicate(tabId);
+    if (!state) return null;
+    const profile = resolveBrowserProfile(state.profileId);
+    const record = this.attachRecord(state, profile);
+    if (state.url) {
+      record.view.webContents.loadURL(state.url).catch((error) => {
+        const message = error instanceof Error ? error.message : 'The page failed to load.';
+        this.patchTab(state.id, { isLoading: false, error: message });
+      });
+    }
+    this.invalidateCredentialTokens();
+    this.afterTabsChanged();
+    return state;
+  }
+
+  reopenClosedTab(): BrowserTabState | null {
+    const state = this.tabs.reopenClosed();
+    if (!state) return null;
+    const profile = resolveBrowserProfile(state.profileId);
+    const record = this.attachRecord(state, profile);
+    if (state.url) {
+      record.view.webContents.loadURL(state.url).catch((error) => {
+        const message = error instanceof Error ? error.message : 'The page failed to load.';
+        this.patchTab(state.id, { isLoading: false, error: message });
+      });
+    }
+    this.invalidateCredentialTokens();
+    this.afterTabsChanged();
+    return state;
+  }
+
+  /** Close a tab. Without force, warns first when the tab has an active form or download. */
+  async closeTab(tabId: string, force = false): Promise<BrowserCloseTabResult> {
+    const record = this.tabRecords.get(tabId);
+    if (!record) return { ok: false, error: 'Tab not found.' };
+    if (!force) {
+      const tab = this.tabs.get(tabId);
+      let hasActiveForm = false;
+      if (tab && /^https?:/i.test(tab.url)) {
+        const contents = record.view.webContents;
+        if (!contents.isDestroyed()) {
+          try {
+            const result = await contents.executeJavaScriptInIsolatedWorld(CREDENTIAL_WORLD_ID, [{
+              code: buildActiveFormScript(),
+              url: 'posse://browser-active-form',
+            }], true) as boolean | undefined;
+            hasActiveForm = result === true;
+          } catch { /* detection failure means no warning */ }
+        }
+      }
+      const warning = tab ? closeTabWarning({ hasDownload: tab.hasDownload, hasActiveForm }) : null;
+      if (warning) return { ok: true, confirm: warning };
+    }
+    this.finalizeCloseTab(tabId);
+    return { ok: true };
+  }
+
+  private finalizeCloseTab(tabId: string): void {
+    const record = this.tabRecords.get(tabId);
+    if (!record) return;
+    const state = this.tabs.get(tabId);
+    const profileId = state?.profileId ?? record.profileId;
+    if (this.attachedTabId === tabId) {
+      if (!this.owner.isDestroyed()) {
+        try { this.owner.contentView.removeChildView(record.view); }
+        catch { /* owner teardown can race native view cleanup */ }
+      }
+      this.attachedTabId = null;
+    }
+    this.tabRecords.delete(tabId);
+    this.historyEntryByTab.delete(tabId);
+    this.popups.delete(record.view);
+    const contents = record.view.webContents;
+    const contentsId = contents.id;
+    if (!contents.isDestroyed()) {
+      this.manager.unregisterBrowserContents(contentsId);
+      contents.close();
+    }
+    this.tabIdByContentsId.delete(contentsId);
+    this.tabs.close(tabId);
+    if (this.tabs.size === 0) this.createTab({ profileId });
+    this.applyRawBounds();
+    this.emitTabs();
+    this.emitActiveState();
+  }
+
+  private handleContentsDestroyed(tabId: string): void {
+    if (this.destroyed) return;
+    const record = this.tabRecords.get(tabId);
+    if (!record) return;
+    const wasActive = this.tabs.activeTabId() === tabId;
+    const state = this.tabs.get(tabId);
+    const openerTabId = state?.openerTabId;
+    const openerStillOpen = Boolean(openerTabId && this.tabRecords.has(openerTabId));
+    let contentsId: number | null = null;
+    for (const [id, mappedTabId] of this.tabIdByContentsId) {
+      if (mappedTabId === tabId) { contentsId = id; break; }
+    }
+    if (this.attachedTabId === tabId) this.attachedTabId = null;
+    this.tabRecords.delete(tabId);
+    this.historyEntryByTab.delete(tabId);
+    this.popups.delete(record.view);
+    if (contentsId !== null) {
+      this.manager.unregisterBrowserContents(contentsId);
+      this.tabIdByContentsId.delete(contentsId);
+    }
+    this.tabs.discard(tabId);
+    if (wasActive && openerStillOpen && openerTabId) this.tabs.activate(openerTabId);
+    if (this.tabs.size === 0) this.createTab({ profileId: state?.profileId ?? 'default' });
+    this.applyRawBounds();
+    this.emitTabs();
+    this.emitActiveState();
+  }
+
+  private openPopupTab(sourceTabId: string, url: string, activate: boolean): WebContentsView {
+    const source = this.tabs.get(sourceTabId);
+    const profile = resolveBrowserProfile(source?.profileId);
+    const state = this.tabs.open({
+      url: url && url !== EMPTY_URL ? url : '',
+      profileId: profile.id,
+      openerTabId: sourceTabId,
+      isPopup: true,
+      activate,
+    });
+    const popup = this.createView(profile);
+    const popupContentsId = popup.webContents.id;
+    this.popups.add(popup);
+    this.manager.registerBrowserContents(popup.webContents, this);
+    popup.webContents.once('destroyed', () => {
+      this.popups.delete(popup);
+      this.manager.unregisterBrowserContents(popupContentsId);
+    });
+    const record: TabRecord = { id: state.id, profileId: profile.id, view: popup };
+    this.tabRecords.set(state.id, record);
+    this.tabIdByContentsId.set(popupContentsId, state.id);
+    this.bindTabEvents(record);
+    return popup;
+  }
 
   setBounds(bounds: EmbeddedBrowserBounds): void {
     this.rawBounds = { ...bounds };
@@ -526,6 +868,7 @@ export class EmbeddedBrowserController {
   }
 
   private applyRawBounds(): void {
+    if (this.destroyed) return;
     const bounds = this.rawBounds;
     if (!bounds) return;
     const safeBounds = scaleAndClampBrowserBounds(
@@ -533,47 +876,70 @@ export class EmbeddedBrowserController {
       this.owner.webContents.getZoomFactor(),
       this.owner.getContentBounds(),
     );
-    if (!safeBounds) {
-      this.detach();
+    const active = this.activeRecord();
+    if (!safeBounds || !active) {
+      this.detachActive();
       return;
     }
-    if (!this.isAttached) {
-      this.owner.contentView.addChildView(this.view);
-      this.isAttached = true;
+    if (this.attachedTabId !== active.id) {
+      this.detachActive();
+      if (!this.owner.isDestroyed()) {
+        try { this.owner.contentView.addChildView(active.view); }
+        catch { /* owner teardown can race native view cleanup */ }
+      }
+      this.attachedTabId = active.id;
     }
-    this.view.setBounds(safeBounds);
+    active.view.setBounds(safeBounds);
   }
 
-  async navigate(input: string): Promise<{ ok: boolean; error?: string }> {
+  private detachActive(): void {
+    if (!this.attachedTabId) return;
+    const record = this.tabRecords.get(this.attachedTabId);
+    if (record && !this.owner.isDestroyed()) {
+      try { this.owner.contentView.removeChildView(record.view); }
+      catch { /* owner teardown can race native view cleanup */ }
+    }
+    this.attachedTabId = null;
+  }
+
+  async navigate(input: string, tabId?: string): Promise<{ ok: boolean; error?: string }> {
     const normalized = normalizeBrowserUrl(input);
     if (normalized.ok === false) return normalized;
+    const record = tabId ? this.tabRecords.get(tabId) : this.activeRecord();
+    if (!record) return { ok: false, error: 'Browser tab is unavailable.' };
+    if (tabId && this.tabs.activeTabId() !== tabId) this.activateTab(tabId);
     this.invalidateCredentialTokens();
-    this.patchState({ error: undefined });
+    this.patchTab(record.id, { error: undefined });
     try {
-      await this.view.webContents.loadURL(normalized.url);
+      await record.view.webContents.loadURL(normalized.url);
       return { ok: true };
     } catch (error) {
       const message = error instanceof Error ? error.message : 'The page failed to load.';
-      this.patchState({ error: message });
+      this.patchTab(record.id, { error: message });
       return { ok: false, error: message };
     }
   }
 
   goBack(): void {
-    if (this.view.webContents.navigationHistory.canGoBack()) this.view.webContents.navigationHistory.goBack();
+    const contents = this.view.webContents;
+    if (!contents.isDestroyed() && contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
   }
 
   goForward(): void {
-    if (this.view.webContents.navigationHistory.canGoForward()) this.view.webContents.navigationHistory.goForward();
+    const contents = this.view.webContents;
+    if (!contents.isDestroyed() && contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
   }
 
   reloadOrStop(): void {
-    if (this.view.webContents.isLoading()) this.view.webContents.stop();
-    else this.view.webContents.reload();
+    const contents = this.view.webContents;
+    if (contents.isDestroyed()) return;
+    if (contents.isLoading()) contents.stop();
+    else contents.reload();
   }
 
   openDevTools(): void {
-    this.view.webContents.openDevTools({ mode: 'detach', activate: true });
+    const contents = this.view.webContents;
+    if (!contents.isDestroyed()) contents.openDevTools({ mode: 'detach', activate: true });
   }
 
   async openExternal(input?: string): Promise<{ ok: boolean; error?: string }> {
@@ -594,100 +960,152 @@ export class EmbeddedBrowserController {
 
   async resetToBlank(): Promise<void> {
     this.invalidateCredentialTokens();
+    this.detachActive();
     for (const popup of Array.from(this.popups)) {
-      if (!popup.isDestroyed()) popup.close();
+      const contents = popup.webContents;
+      if (!contents.isDestroyed()) {
+        this.manager.unregisterBrowserContents(contents.id);
+        contents.close();
+      }
     }
-    try { await this.view.webContents.loadURL(EMPTY_URL); }
-    catch { /* closing/reset can race with teardown */ }
-    this.patchState({ url: '', title: 'Browser', error: undefined, security: 'neutral' });
+    this.popups.clear();
+    for (const record of Array.from(this.tabRecords.values())) {
+      const contents = record.view.webContents;
+      if (!contents.isDestroyed()) {
+        this.manager.unregisterBrowserContents(contents.id);
+        contents.close();
+      }
+    }
+    this.tabRecords.clear();
+    this.tabIdByContentsId.clear();
+    this.historyEntryByTab.clear();
+    this.tabs = new BrowserTabStore();
+    this.attachedTabId = null;
+    this.createTab({ profileId: 'default', title: 'New Tab' });
+    this.emitTabs();
+    this.emitActiveState();
   }
 
   destroy(): void {
     this.invalidateCredentialTokens();
-    this.detach();
+    this.destroyed = true;
+    this.detachActive();
     for (const popup of Array.from(this.popups)) {
-      if (!popup.isDestroyed()) popup.close();
+      const contents = popup.webContents;
+      if (!contents.isDestroyed()) contents.close();
     }
-    // Guard: webContents may already be destroyed during window teardown (#79 exit crash)
-    const wc = this.view?.webContents;
-    if (wc && !wc.isDestroyed()) {
-      this.manager.unregisterBrowserContents(wc.id);
-      wc.close();
+    this.popups.clear();
+    for (const record of Array.from(this.tabRecords.values())) {
+      const contents = record.view.webContents;
+      if (!contents.isDestroyed()) {
+        this.manager.unregisterBrowserContents(contents.id);
+        contents.close();
+      }
     }
+    this.tabRecords.clear();
+    this.tabIdByContentsId.clear();
   }
 
-  private detach(): void {
-    if (!this.isAttached) return;
-    if (!this.owner.isDestroyed()) {
-      try { this.owner.contentView.removeChildView(this.view); }
-      catch { /* owner teardown can race native view cleanup */ }
-    }
-    this.isAttached = false;
-  }
-
-  private bindEvents(): void {
-    const contents = this.view.webContents;
-    this.owner.webContents.on('zoom-changed', () => this.applyRawBounds());
-    contents.on('did-start-loading', () => this.patchState({ isLoading: true, error: undefined }));
-    contents.on('did-stop-loading', () => this.refreshNavigationState());
-    contents.on('did-navigate', (_event, url) => {
-      this.invalidateCredentialTokens();
-      this.patchState({ url, security: browserSecurityState(url), error: undefined });
+  private bindTabEvents(record: TabRecord): void {
+    const contents = record.view.webContents;
+    const tabId = record.id;
+    contents.on('did-start-loading', () => this.patchTab(tabId, { isLoading: true, error: undefined }));
+    contents.on('did-stop-loading', () => this.refreshNavigationState(tabId));
+    contents.on('did-navigate', (_event, url) => this.handleNavigation(tabId, url, false));
+    contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+      if (isMainFrame === false) return;
+      this.handleNavigation(tabId, url, true);
     });
-    contents.on('did-navigate-in-page', (_event, url) => {
-      this.invalidateCredentialTokens();
-      this.patchState({ url, security: browserSecurityState(url), error: undefined });
+    contents.on('page-title-updated', (_event, title) => {
+      const nextTitle = title || 'New Tab';
+      this.patchTab(tabId, { title: nextTitle });
+      if (title) this.updateHistoryTitle(tabId, title);
     });
-    contents.on('page-title-updated', (_event, title) => this.patchState({ title: title || 'Browser' }));
+    contents.on('page-favicon-updated', (_event, favicons) => {
+      const faviconUrl = favicons.find((icon) => typeof icon === 'string' && icon.length > 0);
+      if (faviconUrl) this.patchTab(tabId, { faviconUrl });
+    });
     contents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (!isMainFrame || errorCode === -3) return;
-      this.patchState({
+      this.patchTab(tabId, {
         url: validatedURL || contents.getURL(),
         isLoading: false,
         error: errorDescription || `Navigation failed (${errorCode}).`,
       });
     });
-    contents.setWindowOpenHandler(() => ({
-      action: 'allow',
-      overrideBrowserWindowOptions: {
-        parent: this.owner,
-        show: true,
-        width: 860,
-        height: 720,
-        minWidth: 420,
-        minHeight: 360,
-        title: 'Posse Browser',
-        webPreferences: browserWebPreferences(),
-      },
-    }));
-    contents.on('did-create-window', (popup) => {
-      const popupContentsId = popup.webContents.id;
-      this.popups.add(popup);
-      this.manager.registerBrowserContents(popup.webContents, this);
-      popup.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-      popup.on('closed', () => {
-        this.popups.delete(popup);
-        this.manager.unregisterBrowserContents(popupContentsId);
-      });
+    contents.setWindowOpenHandler((details) => {
+      const popup = this.openPopupTab(tabId, details.url, details.disposition !== 'background-tab');
+      return {
+        action: 'allow',
+        createWindow: () => {
+          // Let Electron finish wiring the popup WebContents before attaching the view.
+          setImmediate(() => this.afterTabsChanged());
+          return popup.webContents;
+        },
+      };
     });
+    contents.once('destroyed', () => this.handleContentsDestroyed(tabId));
   }
 
-  private refreshNavigationState(): void {
-    const contents = this.view.webContents;
+  private handleNavigation(tabId: string, url: string, sameDocument: boolean): void {
+    this.invalidateCredentialTokens();
+    const normalizedUrl = url === EMPTY_URL ? '' : url;
+    this.patchTab(tabId, { url: normalizedUrl, security: browserSecurityState(normalizedUrl || EMPTY_URL), error: undefined });
+    const tab = this.tabs.get(tabId);
+    const record = this.tabRecords.get(tabId);
+    if (!tab || !record || !/^https?:/i.test(normalizedUrl)) return;
+    const entry = this.manager.recordHistory(record.profileId, {
+      url: normalizedUrl,
+      title: sameDocument ? tab.title : '',
+    });
+    if (entry) this.historyEntryByTab.set(tabId, entry.id);
+  }
+
+  private updateHistoryTitle(tabId: string, title: string): void {
+    const entryId = this.historyEntryByTab.get(tabId);
+    const record = this.tabRecords.get(tabId);
+    if (!entryId || !record) return;
+    this.manager.updateHistoryTitle(record.profileId, entryId, title);
+  }
+
+  private refreshNavigationState(tabId: string): void {
+    const record = this.tabRecords.get(tabId);
+    if (!record) return;
+    const contents = record.view.webContents;
+    if (contents.isDestroyed()) return;
     const url = contents.getURL();
-    this.patchState({
-      url: url === EMPTY_URL ? '' : url,
+    const normalizedUrl = url === EMPTY_URL ? '' : url;
+    this.patchTab(tabId, {
+      url: normalizedUrl,
       isLoading: contents.isLoading(),
       canGoBack: contents.navigationHistory.canGoBack(),
       canGoForward: contents.navigationHistory.canGoForward(),
-      security: browserSecurityState(url),
+      security: browserSecurityState(normalizedUrl || EMPTY_URL),
     });
+    const tab = this.tabs.get(tabId);
+    if (tab?.title && tab.title !== 'New Tab') this.updateHistoryTitle(tabId, tab.title);
   }
 
-  private patchState(patch: Partial<EmbeddedBrowserState>): void {
-    this.state = { ...this.state, ...patch };
-    if (this.owner.isDestroyed()) return;
-    this.owner.webContents.send('browser:state', this.state);
+  private patchTab(tabId: string, patch: TabPatch): void {
+    this.tabs.update(tabId, patch);
+    this.emitTabs();
+    if (this.tabs.activeTabId() === tabId) this.emitActiveState();
+  }
+
+  markDownload(contentsId: number): void {
+    const tabId = this.tabIdByContentsId.get(contentsId);
+    if (!tabId) return;
+    this.tabs.update(tabId, { hasDownload: true });
+    this.emitTabs();
+    if (this.tabs.activeTabId() === tabId) this.emitActiveState();
+  }
+
+  clearDownload(contentsId: number): void {
+    const tabId = this.tabIdByContentsId.get(contentsId);
+    if (!tabId) return;
+    this.tabs.update(tabId, { hasDownload: false });
+    this.emitTabs();
+    if (this.tabs.activeTabId() === tabId) this.emitActiveState();
   }
 
   async listCredentialCandidates(): Promise<EmbeddedBrowserCredentialList> {
@@ -833,40 +1251,134 @@ export class EmbeddedBrowserController {
   }
 
   // ===================== Agent browser operations =====================
-  // Driven via the local MCP bridge. All run against the user's visible browser
-  // session (persist:posse-browser-default). No cookies/storage/secrets leak:
+  // Driven via the local MCP bridge. All run against a stable tab ID (explicit
+  // when supplied, otherwise the active tab). No cookies/storage/secrets leak:
   // DOM snapshots are sanitized, input is synthesized via sendInputEvent.
 
-  agentState(): BrowserAgentState {
+  private resolveAgentRecord(tabId?: string): TabRecord | null {
+    if (typeof tabId === 'string' && tabId.length > 0) return this.tabRecords.get(tabId) ?? null;
+    return this.activeRecord();
+  }
+
+  private claimAgentTab(record: TabRecord, activate: boolean): void {
+    if (activate && this.tabs.activeTabId() !== record.id) {
+      this.invalidateCredentialTokens();
+      this.tabs.activate(record.id);
+      this.applyRawBounds();
+      this.emitActiveState();
+    }
+    this.tabs.setAgentControlled(record.id);
+    this.emitTabs();
+    if (this.tabs.activeTabId() === record.id) this.emitActiveState();
+  }
+
+  /** Mark the active (or explicit) tab as agent-controlled. Returns the tab ID. */
+  agentClaimTab(tabId?: string): string | null {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) return null;
+    this.claimAgentTab(record, false);
+    return record.id;
+  }
+
+  clearAgentControl(): void {
+    this.tabs.setAgentControlled(null);
+    this.emitTabs();
+    this.emitActiveState();
+  }
+
+  agentState(tabId?: string): BrowserAgentTargetState {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) throw new Error(tabId ? `Unknown tab ID: ${tabId}` : 'Browser tab is unavailable.');
+    if (typeof tabId === 'string' && tabId.length > 0) {
+      this.tabs.setAgentControlled(record.id);
+      this.emitTabs();
+      if (this.tabs.activeTabId() === record.id) this.emitActiveState();
+    }
+    const tab = this.tabs.get(record.id);
+    if (!tab) throw new Error('Browser tab is unavailable.');
+    const snapshot = this.tabs.snapshot();
     return {
-      url: this.state.url,
-      title: this.state.title,
-      isLoading: this.state.isLoading,
-      canGoBack: this.state.canGoBack,
-      canGoForward: this.state.canGoForward,
-      security: this.state.security,
+      tabId: tab.id,
+      url: tab.url,
+      title: tab.title,
+      isLoading: tab.isLoading,
+      canGoBack: tab.canGoBack,
+      canGoForward: tab.canGoForward,
+      security: tab.security,
+      activeTabId: snapshot.activeTabId,
+      agentControlledTabId: snapshot.agentControlledTabId,
+      tabs: snapshot.tabs.map((item) => ({
+        id: item.id,
+        url: item.url,
+        title: item.title,
+        profileId: item.profileId,
+        isLoading: item.isLoading,
+        canGoBack: item.canGoBack,
+        canGoForward: item.canGoForward,
+        security: item.security,
+        isPopup: item.isPopup,
+        openerTabId: item.openerTabId,
+        agentControlled: item.agentControlled,
+      })),
     };
   }
 
-  async agentNavigate(input: string): Promise<{ ok: boolean; error?: string }> {
-    return this.navigate(input);
+  async agentNavigate(input: string, tabId?: string): Promise<{ ok: boolean; error?: string; tabId?: string }> {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) return { ok: false, error: tabId ? `Unknown tab ID: ${tabId}` : 'Browser is unavailable.' };
+    if (tabId) this.claimAgentTab(record, true);
+    const result = await this.navigate(input, record.id);
+    return { ...result, tabId: record.id };
   }
 
-  async agentScreenshot(): Promise<{ ok: boolean; data?: string; error?: string }> {
-    const contents = this.view.webContents;
+  async agentOpenTab(input: string, profileId?: string): Promise<{ ok: boolean; tabId?: string; url?: string; error?: string }> {
+    const normalized = normalizeBrowserUrl(input);
+    if (normalized.ok === false) return normalized;
+    const fallbackProfile = this.tabs.active()?.profileId ?? 'default';
+    const state = this.createTab({ url: normalized.url, profileId: profileId ?? fallbackProfile, activate: true });
+    const record = this.tabRecords.get(state.id);
+    if (record) this.claimAgentTab(record, true);
+    return { ok: true, tabId: state.id, url: normalized.url };
+  }
+
+  async agentActivateTab(tabId: string): Promise<{ ok: boolean; error?: string; [key: string]: unknown }> {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) return { ok: false, error: `Unknown tab ID: ${tabId}` };
+    this.claimAgentTab(record, true);
+    return { ok: true, ...this.agentState(record.id) };
+  }
+
+  /** Sanitized history for the active tab's profile — URL/title/origin/time only. */
+  agentHistory(query = '', range: BrowserHistoryTimeRange = {}): { ok: boolean; profileId: string; entries: BrowserHistoryEntry[] } {
+    const profileId = this.tabs.active()?.profileId ?? 'default';
+    return {
+      ok: true,
+      profileId,
+      entries: historyForAgent(this.manager.listHistory(profileId, query, range)),
+    };
+  }
+
+  async agentScreenshot(tabId?: string): Promise<{ ok: boolean; data?: string; error?: string; tabId?: string }> {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) return { ok: false, error: tabId ? `Unknown tab ID: ${tabId}` : 'Browser is unavailable.' };
+    if (tabId) this.claimAgentTab(record, true);
+    const contents = record.view.webContents;
     if (contents.isDestroyed()) return { ok: false, error: 'Browser is unavailable.' };
     try {
       const image = await contents.capturePage();
       const png = image.toDataURL();
       // data:image/png;base64,... — pixels only, no DOM/secret content embedded.
-      return { ok: true, data: png };
+      return { ok: true, data: png, tabId: record.id };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'Screenshot failed.' };
     }
   }
 
-  async agentDomSnapshot(options: BrowserAgentDomSnapshotOptions): Promise<{ ok: boolean; snapshot?: unknown; error?: string }> {
-    const contents = this.view.webContents;
+  async agentDomSnapshot(options: BrowserAgentDomSnapshotOptions, tabId?: string): Promise<{ ok: boolean; snapshot?: unknown; error?: string; tabId?: string }> {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) return { ok: false, error: tabId ? `Unknown tab ID: ${tabId}` : 'Browser is unavailable.' };
+    if (tabId) this.claimAgentTab(record, true);
+    const contents = record.view.webContents;
     if (contents.isDestroyed()) return { ok: false, error: 'Browser is unavailable.' };
     try {
       const result = await contents.executeJavaScriptInIsolatedWorld(CREDENTIAL_WORLD_ID, [{
@@ -875,14 +1387,17 @@ export class EmbeddedBrowserController {
       }], true) as { snapshot?: unknown; error?: string } | undefined;
       if (!result) return { ok: false, error: 'DOM snapshot returned no result.' };
       if (result.error) return { ok: false, error: result.error };
-      return { ok: true, snapshot: result.snapshot };
+      return { ok: true, snapshot: result.snapshot, tabId: record.id };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'DOM snapshot failed.' };
     }
   }
 
-  async agentClick(click: BrowserAgentClick): Promise<{ ok: boolean; error?: string }> {
-    const contents = this.view.webContents;
+  async agentClick(click: BrowserAgentClick, tabId?: string): Promise<{ ok: boolean; error?: string; tabId?: string }> {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) return { ok: false, error: tabId ? `Unknown tab ID: ${tabId}` : 'Browser is unavailable.' };
+    if (tabId) this.claimAgentTab(record, true);
+    const contents = record.view.webContents;
     if (contents.isDestroyed()) return { ok: false, error: 'Browser is unavailable.' };
     if (!Number.isFinite(click.x) || !Number.isFinite(click.y)) {
       return { ok: false, error: 'Click coordinates must be finite numbers.' };
@@ -893,14 +1408,17 @@ export class EmbeddedBrowserController {
       contents.sendInputEvent({ type: 'mouseMove', x: click.x, y: click.y });
       contents.sendInputEvent({ type: 'mouseDown', x: click.x, y: click.y, button: buttonConstant, clickCount: 1 });
       contents.sendInputEvent({ type: 'mouseUp', x: click.x, y: click.y, button: buttonConstant, clickCount: 1 });
-      return { ok: true };
+      return { ok: true, tabId: record.id };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'Click failed.' };
     }
   }
 
-  async agentType(options: BrowserAgentTypeOptions): Promise<{ ok: boolean; error?: string }> {
-    const contents = this.view.webContents;
+  async agentType(options: BrowserAgentTypeOptions, tabId?: string): Promise<{ ok: boolean; error?: string; tabId?: string }> {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) return { ok: false, error: tabId ? `Unknown tab ID: ${tabId}` : 'Browser is unavailable.' };
+    if (tabId) this.claimAgentTab(record, true);
+    const contents = record.view.webContents;
     if (contents.isDestroyed()) return { ok: false, error: 'Browser is unavailable.' };
     if (typeof options.text !== 'string') return { ok: false, error: 'text is required.' };
     try {
@@ -921,34 +1439,40 @@ export class EmbeddedBrowserController {
         contents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
         contents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
       }
-      return { ok: true };
+      return { ok: true, tabId: record.id };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'Type failed.' };
     }
   }
 
-  async agentKeypress(key: string): Promise<{ ok: boolean; error?: string }> {
-    const contents = this.view.webContents;
+  async agentKeypress(key: string, tabId?: string): Promise<{ ok: boolean; error?: string; tabId?: string }> {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) return { ok: false, error: tabId ? `Unknown tab ID: ${tabId}` : 'Browser is unavailable.' };
+    if (tabId) this.claimAgentTab(record, true);
+    const contents = record.view.webContents;
     if (contents.isDestroyed()) return { ok: false, error: 'Browser is unavailable.' };
     if (typeof key !== 'string' || !key) return { ok: false, error: 'key is required.' };
     try {
       contents.sendInputEvent({ type: 'keyDown', keyCode: key });
       contents.sendInputEvent({ type: 'keyUp', keyCode: key });
-      return { ok: true };
+      return { ok: true, tabId: record.id };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'Keypress failed.' };
     }
   }
 
-  async agentScroll(options: { selector?: BrowserAgentElementSelector; x?: number; y?: number }): Promise<{ ok: boolean; error?: string }> {
-    const contents = this.view.webContents;
+  async agentScroll(options: { selector?: BrowserAgentElementSelector; x?: number; y?: number }, tabId?: string): Promise<{ ok: boolean; error?: string; tabId?: string }> {
+    const record = this.resolveAgentRecord(tabId);
+    if (!record) return { ok: false, error: tabId ? `Unknown tab ID: ${tabId}` : 'Browser is unavailable.' };
+    if (tabId) this.claimAgentTab(record, true);
+    const contents = record.view.webContents;
     if (contents.isDestroyed()) return { ok: false, error: 'Browser is unavailable.' };
     try {
       const result = await contents.executeJavaScriptInIsolatedWorld(CREDENTIAL_WORLD_ID, [{
         code: buildScrollScript(options),
         url: 'posse://browser-scroll',
       }], true) as { ok?: boolean; error?: string } | undefined;
-      return result?.error ? { ok: false, error: result.error } : { ok: true };
+      return result?.error ? { ok: false, error: result.error } : { ok: true, tabId: record.id };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'Scroll failed.' };
     }
@@ -1010,6 +1534,8 @@ export class EmbeddedBrowserController {
 
 export class EmbeddedBrowserManager {
   private readonly browserSession: Session;
+  private readonly sessions = new Map<string, Session>();
+  private readonly historyStores = new Map<string, BrowserHistoryStore>();
   private readonly controllers = new Map<number, EmbeddedBrowserController>();
   private readonly controllersByOwner = new WeakMap<BrowserWindow, EmbeddedBrowserController>();
   private readonly controllersByContents = new Map<number, EmbeddedBrowserController>();
@@ -1017,8 +1543,17 @@ export class EmbeddedBrowserManager {
   private readonly permissionGrants = new Set<string>();
 
   constructor() {
-    this.browserSession = session.fromPartition(BROWSER_PARTITION, { cache: true });
-    this.configureSession();
+    for (const profile of BROWSER_PROFILES) {
+      const browserSession = session.fromPartition(profile.partition, { cache: true });
+      this.sessions.set(profile.id, browserSession);
+      this.historyStores.set(profile.id, new BrowserHistoryStore({
+        profileId: profile.id,
+        persist: profile.persistHistory,
+        filePath: historyFilePath(app.getPath('userData'), profile.id),
+      }));
+      this.configureSession(browserSession);
+    }
+    this.browserSession = this.sessions.get('default')!;
   }
 
   controllerFor(owner: BrowserWindow): EmbeddedBrowserController {
@@ -1065,6 +1600,47 @@ export class EmbeddedBrowserManager {
     return fallback;
   }
 
+  setAgentActive(active: boolean): void {
+    if (!active) {
+      this.clearAgentControl();
+      return;
+    }
+    this.agentController()?.agentClaimTab();
+  }
+
+  clearAgentControl(): void {
+    for (const controller of this.controllers.values()) controller.clearAgentControl();
+  }
+
+  historyFor(profileId: string): BrowserHistoryStore {
+    const id = resolveBrowserProfile(profileId).id;
+    return this.historyStores.get(id)!;
+  }
+
+  recordHistory(profileId: string, input: BrowserHistoryInput): BrowserHistoryEntry | null {
+    return this.historyFor(profileId).record(input);
+  }
+
+  updateHistoryTitle(profileId: string, entryId: string, title: string): void {
+    this.historyFor(profileId).updateTitle(entryId, title);
+  }
+
+  listHistory(profileId: string, query = '', range: BrowserHistoryTimeRange = {}): BrowserHistoryEntry[] {
+    return this.historyFor(profileId).search(query, range);
+  }
+
+  deleteHistory(profileId: string, entryId: string): boolean {
+    return this.historyFor(profileId).deleteEntry(entryId);
+  }
+
+  clearHistoryRange(profileId: string, range: BrowserHistoryTimeRange): number {
+    return this.historyFor(profileId).clearRange(range);
+  }
+
+  clearAllHistory(profileId: string): number {
+    return this.historyFor(profileId).clearAll();
+  }
+
   resolvePermission(owner: BrowserWindow, requestId: string, allow: boolean): boolean {
     const pending = this.pendingPermissions.get(requestId);
     if (!pending || pending.ownerId !== owner.webContents.id) return false;
@@ -1079,11 +1655,13 @@ export class EmbeddedBrowserManager {
     this.pendingPermissions.clear();
     this.permissionGrants.clear();
     await Promise.all(Array.from(this.controllers.values(), controller => controller.resetToBlank()));
-    await Promise.all([
-      this.browserSession.clearStorageData(),
-      this.browserSession.clearCache(),
-      this.browserSession.clearAuthCache(),
-    ]);
+    const sessions = Array.from(this.sessions.values());
+    await Promise.all(sessions.flatMap((browserSession) => [
+      browserSession.clearStorageData(),
+      browserSession.clearCache(),
+      browserSession.clearAuthCache(),
+    ]));
+    for (const store of this.historyStores.values()) store.clearAll();
   }
 
   registerBrowserContents(contents: WebContents, controller: EmbeddedBrowserController): void {
@@ -1099,12 +1677,12 @@ export class EmbeddedBrowserManager {
     }
   }
 
-  private configureSession(): void {
-    this.browserSession.setPermissionCheckHandler((contents, permission, requestingOrigin) => {
+  private configureSession(browserSession: Session): void {
+    browserSession.setPermissionCheckHandler((contents, permission, requestingOrigin) => {
       if (!contents || !this.controllersByContents.has(contents.id)) return false;
       return this.permissionGrants.has(this.permissionKey(normalizedOrigin(requestingOrigin), permission));
     });
-    this.browserSession.setPermissionRequestHandler((contents, permission, callback) => {
+    browserSession.setPermissionRequestHandler((contents, permission, callback) => {
       const controller = this.controllersByContents.get(contents.id);
       if (!controller || !ALLOWED_PERMISSIONS.has(permission)) {
         callback(false);
@@ -1121,8 +1699,11 @@ export class EmbeddedBrowserManager {
       });
       controller.sendPermission({ id, permission, origin });
     });
-    this.browserSession.on('will-download', (_event, item, contents) => {
-      if (!this.controllersByContents.has(contents.id)) return;
+    browserSession.on('will-download', (_event, item, contents) => {
+      const controller = this.controllersByContents.get(contents.id);
+      if (!controller) return;
+      controller.markDownload(contents.id);
+      item.once('done', () => controller.clearDownload(contents.id));
       item.setSaveDialogOptions({ title: 'Save browser download', defaultPath: item.getFilename() });
     });
   }

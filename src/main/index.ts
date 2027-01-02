@@ -38,6 +38,9 @@ import {
   type EmbeddedBrowserCredentialList,
   type EmbeddedBrowserCredentialAction,
   type EmbeddedBrowserCredentialMappings,
+  type BrowserTabsState,
+  type BrowserCloseTabResult,
+  type BrowserHistoryEntry,
 } from './browser-controller';
 import { startBrowserOpsServer, type BrowserOpsServer } from './browser-ops-server';
 import { startChatGptBridgeService, type ChatGptBridge } from './chatgpt-bridge-service';
@@ -2830,6 +2833,67 @@ function registerIPC(): void {
   });
   ipcMain.handle('browser:get-state', (event): EmbeddedBrowserState | null => {
     return browserForEvent(event)?.controller.currentState() ?? null;
+  });
+  ipcMain.handle('browser:get-tabs', (event): BrowserTabsState | null => {
+    return browserForEvent(event)?.controller.tabsSnapshot() ?? null;
+  });
+  ipcMain.handle('browser:create-tab', (event, input?: string, profileId?: string) => {
+    const browser = browserForEvent(event);
+    if (!browser || (input !== undefined && typeof input !== 'string') || (profileId !== undefined && typeof profileId !== 'string')) {
+      return { ok: false, error: 'Browser is unavailable.' };
+    }
+    browser.controller.createTab({ url: input ?? '', profileId });
+    return { ok: true, tabs: browser.controller.tabsSnapshot(), state: browser.controller.currentState() };
+  });
+  ipcMain.handle('browser:activate-tab', (event, tabId: string) => {
+    const browser = browserForEvent(event);
+    if (!browser || typeof tabId !== 'string') return false;
+    return browser.controller.activateTab(tabId);
+  });
+  ipcMain.handle('browser:close-tab', async (event, tabId: string, force = false): Promise<BrowserCloseTabResult> => {
+    const browser = browserForEvent(event);
+    if (!browser || typeof tabId !== 'string' || typeof force !== 'boolean') return { ok: false, error: 'Browser is unavailable.' };
+    return browser.controller.closeTab(tabId, force);
+  });
+  ipcMain.handle('browser:duplicate-tab', (event, tabId: string) => {
+    const browser = browserForEvent(event);
+    if (!browser || typeof tabId !== 'string') return { ok: false };
+    return { ok: Boolean(browser.controller.duplicateTab(tabId)), tabs: browser.controller.tabsSnapshot() };
+  });
+  ipcMain.handle('browser:reorder-tab', (event, tabId: string, toIndex: number) => {
+    const browser = browserForEvent(event);
+    if (!browser || typeof tabId !== 'string' || !Number.isFinite(toIndex)) return false;
+    return browser.controller.reorderTab(tabId, toIndex);
+  });
+  ipcMain.handle('browser:reopen-tab', (event) => {
+    const browser = browserForEvent(event);
+    if (!browser) return { ok: false, error: 'Browser is unavailable.' };
+    return { ok: Boolean(browser.controller.reopenClosedTab()), tabs: browser.controller.tabsSnapshot() };
+  });
+  ipcMain.handle('browser:history-list', (event, profileId?: string, query?: string): BrowserHistoryEntry[] => {
+    const browser = browserForEvent(event);
+    if (!browser || !embeddedBrowserManager) return [];
+    if (profileId !== undefined && typeof profileId !== 'string') return [];
+    if (query !== undefined && typeof query !== 'string') return [];
+    return embeddedBrowserManager.listHistory(profileId || 'default', query || '');
+  });
+  ipcMain.handle('browser:history-delete', (event, profileId: string, entryId: string) => {
+    if (!browserForEvent(event) || !embeddedBrowserManager) return false;
+    if (typeof profileId !== 'string' || typeof entryId !== 'string') return false;
+    return embeddedBrowserManager.deleteHistory(profileId, entryId);
+  });
+  ipcMain.handle('browser:history-clear-range', (event, profileId: string, from?: number, to?: number) => {
+    if (!browserForEvent(event) || !embeddedBrowserManager) return 0;
+    if (typeof profileId !== 'string') return 0;
+    const range: { from?: number; to?: number } = {};
+    if (typeof from === 'number' && Number.isFinite(from)) range.from = from;
+    if (typeof to === 'number' && Number.isFinite(to)) range.to = to;
+    return embeddedBrowserManager.clearHistoryRange(profileId, range);
+  });
+  ipcMain.handle('browser:history-clear-all', (event, profileId: string) => {
+    if (!browserForEvent(event) || !embeddedBrowserManager) return 0;
+    if (typeof profileId !== 'string') return 0;
+    return embeddedBrowserManager.clearAllHistory(profileId);
   });
   ipcMain.handle('browser:navigate', async (event, input: string) => {
     const browser = browserForEvent(event);

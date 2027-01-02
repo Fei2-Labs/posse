@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Posse</title>
   <link rel="stylesheet" href="../../node_modules/@xterm/xterm/css/xterm.css">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*;">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -206,6 +206,11 @@
 
       <section id="inspector-browser-panel" class="inspector-tab-panel" role="tabpanel" aria-labelledby="inspector-browser-tab" hidden>
         <div id="browser-toolbar">
+          <div id="browser-tab-strip">
+            <div id="browser-tabs" class="browser-tabs" role="tablist" aria-label="Browser tabs"></div>
+            <button id="browser-new-tab" class="toolbar-icon-btn browser-strip-btn" type="button" title="New tab" aria-label="New tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>
+            <button id="browser-reopen-tab" class="toolbar-icon-btn browser-strip-btn" type="button" title="Reopen closed tab" aria-label="Reopen closed tab" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>
+          </div>
           <form id="browser-address-form" autocomplete="off">
             <button id="browser-back" class="toolbar-icon-btn" type="button" title="Back" aria-label="Back" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
             <button id="browser-forward" class="toolbar-icon-btn" type="button" title="Forward" aria-label="Forward" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
@@ -216,8 +221,13 @@
             </label>
           </form>
           <div id="browser-actions" role="toolbar" aria-label="Browser tools">
+            <select id="browser-profile-select" class="browser-profile-select" title="Browser profile for new tabs and history" aria-label="Browser profile">
+              <option value="default">Default</option>
+              <option value="private">Private</option>
+            </select>
             <span id="browser-origin-label">No page loaded</span>
             <span id="browser-agent-owner" class="browser-agent-owner hidden" title="An agent session is controlling this browser" aria-label="Agent controlling browser"></span>
+            <button id="browser-history-btn" class="toolbar-icon-btn" type="button" title="Browsing history" aria-label="Browsing history" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg></button>
             <button id="browser-external" class="toolbar-icon-btn" type="button" title="Open in default browser" aria-label="Open in default browser" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></button>
             <button id="browser-devtools" class="toolbar-icon-btn" type="button" title="Open DevTools" aria-label="Open DevTools" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 9-3 3 3 3"/><path d="m16 9 3 3-3 3"/><path d="m14 5-4 14"/></svg></button>
             <button id="browser-credentials" class="toolbar-icon-btn" type="button" title="Fill with Bitwarden (rbw)" aria-label="Fill with Bitwarden (rbw)" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m11 12 9-9 2 2-2 2 1 1-2 2-1-1-3 3"/></svg></button>
@@ -238,6 +248,26 @@
         <div id="browser-permission" role="alert" hidden>
           <div><strong id="browser-permission-title">Permission requested</strong><span id="browser-permission-origin"></span></div>
           <div class="browser-permission-actions"><button id="browser-permission-deny" class="btn-cancel" type="button">Deny</button><button id="browser-permission-allow" class="toolbar-btn" type="button">Allow</button></div>
+        </div>
+        <div id="browser-history-panel" class="browser-history-panel" hidden>
+          <div class="browser-history-header">
+            <strong>History</strong>
+            <span id="browser-history-profile-label" class="browser-history-profile-label"></span>
+            <button id="browser-history-close" class="toolbar-icon-btn" type="button" title="Close history" aria-label="Close history"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+          </div>
+          <div class="browser-history-controls">
+            <input id="browser-history-search" class="browser-history-search" type="search" placeholder="Search history by title, URL, or origin" autocomplete="off" spellcheck="false" aria-label="Search history">
+            <select id="browser-history-range" class="browser-history-range" aria-label="History time range">
+              <option value="all">All time</option>
+              <option value="hour">Last hour</option>
+              <option value="day">Last 24 hours</option>
+              <option value="week">Last 7 days</option>
+            </select>
+            <button id="browser-history-clear-range" class="browser-credential-action" type="button">Clear range</button>
+            <button id="browser-history-clear-all" class="browser-credential-action" type="button">Clear all</button>
+          </div>
+          <div id="browser-history-list" class="browser-history-list" role="list"></div>
+          <div id="browser-history-empty" class="browser-history-empty" hidden>No history for this profile yet.</div>
         </div>
         <div id="browser-viewport">
           <div id="browser-empty" class="browser-state">

@@ -60,13 +60,47 @@ const ICON: Record<string, string> = {
 type OpenEditorResult = { ok: true } | { ok: false; error: string };
 
 type EmbeddedBrowserState = {
+  tabId?: string;
   url: string;
   title: string;
+  faviconUrl?: string;
   isLoading: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
   security: 'secure' | 'local' | 'insecure' | 'neutral';
   error?: string;
+};
+
+type BrowserTabSummary = {
+  id: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  profileId: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  security: 'secure' | 'local' | 'insecure' | 'neutral';
+  error?: string;
+  openerTabId?: string;
+  isPopup: boolean;
+  hasDownload: boolean;
+  agentControlled: boolean;
+};
+
+type BrowserTabsState = {
+  tabs: BrowserTabSummary[];
+  activeTabId: string | null;
+  agentControlledTabId: string | null;
+  closedTabCount: number;
+};
+
+type BrowserHistoryEntryView = {
+  id: string;
+  url: string;
+  title: string;
+  origin: string;
+  visitedAt: number;
 };
 
 type PtySessionInfo = {
@@ -124,6 +158,17 @@ declare global {
       inspectorGitDiff: (rootPath: string, relPath: string, staged: boolean, untracked: boolean) => Promise<{ ok: boolean; error?: string; diff?: string; truncated?: boolean }>;
       browserSetBounds: (bounds: { x: number; y: number; width: number; height: number; visible: boolean }) => void;
       browserGetState: () => Promise<EmbeddedBrowserState | null>;
+      browserGetTabs: () => Promise<BrowserTabsState | null>;
+      browserCreateTab: (input?: string, profileId?: string) => Promise<{ ok: boolean; error?: string }>;
+      browserActivateTab: (tabId: string) => Promise<boolean>;
+      browserCloseTab: (tabId: string, force?: boolean) => Promise<{ ok: boolean; confirm?: 'form' | 'download'; error?: string }>;
+      browserDuplicateTab: (tabId: string) => Promise<{ ok: boolean }>;
+      browserReorderTab: (tabId: string, toIndex: number) => Promise<boolean>;
+      browserReopenTab: () => Promise<{ ok: boolean }>;
+      browserHistoryList: (profileId: string, query?: string) => Promise<BrowserHistoryEntryView[]>;
+      browserHistoryDelete: (profileId: string, entryId: string) => Promise<boolean>;
+      browserHistoryClearRange: (profileId: string, from?: number, to?: number) => Promise<number>;
+      browserHistoryClearAll: (profileId: string) => Promise<number>;
       browserNavigate: (input: string) => Promise<{ ok: boolean; error?: string }>;
       browserCredentialCandidates: () => Promise<{ ok: boolean; code?: string; candidates?: Array<{ token: string; id: string; name: string; username?: string; folder?: string; organization?: string; collection?: string; match: 'exact-origin' | 'same-host' | 'search'; offItemOrigin: boolean }> }>;
       browserCredentialSearch: (query: string) => Promise<{ ok: boolean; code?: string; candidates?: Array<{ token: string; id: string; name: string; username?: string; folder?: string; organization?: string; collection?: string; match: 'exact-origin' | 'same-host' | 'search'; offItemOrigin: boolean }> }>;
@@ -141,6 +186,7 @@ declare global {
       browserClearProfile: () => Promise<{ ok: boolean; error?: string }>;
       browserResolvePermission: (requestId: string, allow: boolean) => Promise<boolean>;
       onBrowserState: (cb: (state: EmbeddedBrowserState) => void) => void;
+      onBrowserTabs: (cb: (state: BrowserTabsState) => void) => void;
       onBrowserPermission: (cb: (request: { id: string; permission: string; origin: string }) => void) => void;
       remoteUploadFiles: (args: { destDir: string }) => Promise<{ ok: boolean; uploaded: string[]; skipped?: string[]; error?: string }>;
       remoteDownloadFile: (args: { remotePath: string }) => Promise<{ ok: boolean; savedTo?: string; error?: string }>;
@@ -2344,6 +2390,20 @@ const browserCredentialsStatus = requiredBrowserElement<HTMLElement>('browser-cr
 const browserCredentialsSearch = requiredBrowserElement<HTMLInputElement>('browser-credentials-search');
 const browserCredentialsRemembered = requiredBrowserElement<HTMLElement>('browser-credentials-remembered');
 const browserPasskeyExternal = requiredBrowserElement<HTMLButtonElement>('browser-passkey-external');
+const browserTabsEl = requiredBrowserElement<HTMLElement>('browser-tabs');
+const browserNewTabBtn = requiredBrowserElement<HTMLButtonElement>('browser-new-tab');
+const browserReopenTabBtn = requiredBrowserElement<HTMLButtonElement>('browser-reopen-tab');
+const browserProfileSelect = requiredBrowserElement<HTMLSelectElement>('browser-profile-select');
+const browserHistoryBtn = requiredBrowserElement<HTMLButtonElement>('browser-history-btn');
+const browserHistoryPanel = requiredBrowserElement<HTMLElement>('browser-history-panel');
+const browserHistoryProfileLabel = requiredBrowserElement<HTMLElement>('browser-history-profile-label');
+const browserHistoryClose = requiredBrowserElement<HTMLButtonElement>('browser-history-close');
+const browserHistorySearch = requiredBrowserElement<HTMLInputElement>('browser-history-search');
+const browserHistoryRange = requiredBrowserElement<HTMLSelectElement>('browser-history-range');
+const browserHistoryClearRange = requiredBrowserElement<HTMLButtonElement>('browser-history-clear-range');
+const browserHistoryClearAll = requiredBrowserElement<HTMLButtonElement>('browser-history-clear-all');
+const browserHistoryList = requiredBrowserElement<HTMLElement>('browser-history-list');
+const browserHistoryEmpty = requiredBrowserElement<HTMLElement>('browser-history-empty');
 
 const BROWSER_RELOAD_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>';
 const BROWSER_STOP_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>';
@@ -2358,6 +2418,14 @@ let browserExpanded = false;
 let browserBoundsFrame: number | null = null;
 let browserPermissionRequest: { id: string; permission: string; origin: string } | null = null;
 let browserOverlayOpen = false;
+let browserTabs: BrowserTabsState = {
+  tabs: [], activeTabId: null, agentControlledTabId: null, closedTabCount: 0,
+};
+let browserProfileId: 'default' | 'private' = 'default';
+let browserHistoryOpen = false;
+let browserHistoryEntries: BrowserHistoryEntryView[] = [];
+let browserHistorySearchTimer: number | null = null;
+let draggingBrowserTabId: string | null = null;
 
 function browserOrigin(url: string): string {
   try { return new URL(url).origin; }
@@ -2402,6 +2470,258 @@ async function navigateEmbeddedBrowser(input: string): Promise<void> {
     browserState = { ...browserState, isLoading: false, error: result.error || 'The page could not be opened.' };
     renderBrowserState();
   }
+}
+
+function browserTabInitial(title: string): string {
+  const trimmed = title.trim();
+  if (!trimmed || trimmed === 'New Tab') return '•';
+  return trimmed.slice(0, 1).toUpperCase();
+}
+
+function renderBrowserTabs(): void {
+  const scrollLeft = browserTabsEl.scrollLeft;
+  browserTabsEl.replaceChildren();
+  for (const tab of browserTabs.tabs) {
+    const active = tab.id === browserTabs.activeTabId;
+    const item = document.createElement('div');
+    item.className = 'browser-tab';
+    if (active) item.classList.add('active');
+    if (tab.agentControlled) item.classList.add('agent-controlled');
+    if (tab.isPopup) item.classList.add('popup');
+    if (tab.profileId === 'private') item.classList.add('private');
+    item.dataset.tabId = tab.id;
+    item.setAttribute('role', 'tab');
+    item.setAttribute('aria-selected', String(active));
+    item.tabIndex = active ? 0 : -1;
+    item.draggable = true;
+
+    const icon = document.createElement('span');
+    icon.className = 'browser-tab-favicon';
+    if (tab.faviconUrl) {
+      const img = document.createElement('img');
+      img.alt = '';
+      img.src = tab.faviconUrl;
+      img.addEventListener('error', () => {
+        img.remove();
+        icon.textContent = browserTabInitial(tab.title);
+      });
+      icon.append(img);
+    } else {
+      icon.textContent = browserTabInitial(tab.title);
+    }
+
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'browser-tab-main';
+    main.title = tab.isPopup && tab.openerTabId
+      ? `${tab.title || 'New Tab'} (opened from another tab; closing returns to opener)`
+      : (tab.url || tab.title || 'New Tab');
+    const title = document.createElement('span');
+    title.className = 'browser-tab-title';
+    title.textContent = tab.title || 'New Tab';
+    main.append(title);
+    if (tab.isLoading) {
+      const spinner = document.createElement('span');
+      spinner.className = 'browser-tab-loading';
+      spinner.setAttribute('aria-label', 'Loading');
+      main.append(spinner);
+    }
+    if (tab.agentControlled) {
+      const badge = document.createElement('span');
+      badge.className = 'browser-tab-agent';
+      badge.textContent = 'Agent';
+      badge.title = 'An agent controls this tab';
+      main.append(badge);
+    }
+    main.addEventListener('click', () => { void window.posse.browserActivateTab(tab.id); });
+
+    const duplicate = document.createElement('button');
+    duplicate.type = 'button';
+    duplicate.className = 'browser-tab-action browser-tab-duplicate';
+    duplicate.textContent = '⧉';
+    duplicate.title = 'Duplicate tab';
+    duplicate.setAttribute('aria-label', `Duplicate ${tab.title || 'tab'}`);
+    duplicate.addEventListener('click', (event) => {
+      event.stopPropagation();
+      void window.posse.browserDuplicateTab(tab.id);
+    });
+
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'browser-tab-action browser-tab-close';
+    close.textContent = '×';
+    close.title = 'Close tab';
+    close.setAttribute('aria-label', `Close ${tab.title || 'tab'}`);
+    close.addEventListener('click', (event) => {
+      event.stopPropagation();
+      void closeBrowserTab(tab.id);
+    });
+
+    item.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        void window.posse.browserActivateTab(tab.id);
+      }
+    });
+    item.addEventListener('dragstart', (event) => {
+      draggingBrowserTabId = tab.id;
+      item.classList.add('dragging');
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', tab.id);
+      }
+    });
+    item.addEventListener('dragend', () => {
+      draggingBrowserTabId = null;
+      item.classList.remove('dragging');
+      for (const el of browserTabsEl.querySelectorAll('.drag-over')) el.classList.remove('drag-over');
+    });
+    item.addEventListener('dragover', (event) => {
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+      if (draggingBrowserTabId && draggingBrowserTabId !== tab.id) item.classList.add('drag-over');
+    });
+    item.addEventListener('dragleave', () => item.classList.remove('drag-over'));
+    item.addEventListener('drop', (event) => {
+      event.preventDefault();
+      item.classList.remove('drag-over');
+      const sourceId = draggingBrowserTabId || event.dataTransfer?.getData('text/plain') || '';
+      if (!sourceId || sourceId === tab.id) return;
+      const fromIndex = browserTabs.tabs.findIndex((entry) => entry.id === sourceId);
+      const toIndex = browserTabs.tabs.findIndex((entry) => entry.id === tab.id);
+      if (fromIndex < 0 || toIndex < 0) return;
+      void window.posse.browserReorderTab(sourceId, toIndex);
+    });
+
+    item.append(icon, main, duplicate, close);
+    browserTabsEl.append(item);
+  }
+  browserTabsEl.scrollLeft = scrollLeft;
+  browserReopenTabBtn.disabled = browserTabs.closedTabCount === 0;
+  browserReopenTabBtn.title = browserTabs.closedTabCount > 0
+    ? `Reopen closed tab (${browserTabs.closedTabCount})`
+    : 'Reopen closed tab';
+  browserProfileSelect.value = browserProfileId;
+}
+
+async function closeBrowserTab(tabId: string, force = false): Promise<void> {
+  const result = await window.posse.browserCloseTab(tabId, force);
+  if (!result.ok) {
+    if (result.error) showNavToast(result.error);
+    return;
+  }
+  if (result.confirm && !force) {
+    const download = result.confirm === 'download';
+    const form = result.confirm === 'form';
+    const title = download
+      ? 'This tab has an active download. Close it?'
+      : 'This tab has an unsaved form. Close it?';
+    const message = download
+      ? 'A download started from this tab. Closing it may interrupt the download.'
+      : form ? 'A form field in this tab contains text. Closing it discards the input.' : 'Close this tab?';
+    const confirmed = await confirmDangerDialog(title, message, 'Close tab');
+    if (!confirmed) return;
+    await window.posse.browserCloseTab(tabId, true);
+  }
+}
+
+function formatHistoryTime(visitedAt: number): string {
+  try {
+    return new Date(visitedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function historyClearRangeBounds(): { from?: number; to?: number } {
+  const now = Date.now();
+  const range = browserHistoryRange.value;
+  if (range === 'hour') return { from: now - 60 * 60 * 1000, to: now };
+  if (range === 'day') return { from: now - 24 * 60 * 60 * 1000, to: now };
+  if (range === 'week') return { from: now - 7 * 24 * 60 * 60 * 1000, to: now };
+  return {};
+}
+
+function renderBrowserHistory(): void {
+  browserHistoryList.replaceChildren();
+  browserHistoryEmpty.hidden = browserHistoryEntries.length > 0;
+  browserHistoryProfileLabel.textContent = browserProfileId === 'private'
+    ? 'Private profile · not saved'
+    : 'Default profile · saved';
+  for (const entry of browserHistoryEntries) {
+    const row = document.createElement('div');
+    row.className = 'browser-history-row';
+    row.setAttribute('role', 'listitem');
+    const main = document.createElement('div');
+    main.className = 'browser-history-main';
+    const title = document.createElement('div');
+    title.className = 'browser-history-title';
+    title.textContent = entry.title || entry.origin;
+    const url = document.createElement('div');
+    url.className = 'browser-history-url';
+    url.textContent = entry.url;
+    const meta = document.createElement('div');
+    meta.className = 'browser-history-meta';
+    const origin = document.createElement('span');
+    origin.textContent = entry.origin;
+    const time = document.createElement('span');
+    time.textContent = formatHistoryTime(entry.visitedAt);
+    meta.append(origin, time);
+    main.append(title, url, meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'browser-history-actions';
+    const openCurrent = document.createElement('button');
+    openCurrent.type = 'button';
+    openCurrent.className = 'browser-credential-action';
+    openCurrent.textContent = 'Open';
+    openCurrent.title = 'Open in current tab';
+    openCurrent.addEventListener('click', () => { void openHistoryEntry(entry.url, 'current'); });
+    const openNew = document.createElement('button');
+    openNew.type = 'button';
+    openNew.className = 'browser-credential-action';
+    openNew.textContent = 'New tab';
+    openNew.title = 'Open in new tab';
+    openNew.addEventListener('click', () => { void openHistoryEntry(entry.url, 'new'); });
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'browser-credential-action';
+    remove.textContent = 'Delete';
+    remove.title = 'Delete this history entry';
+    remove.addEventListener('click', async () => {
+      await window.posse.browserHistoryDelete(browserProfileId, entry.id);
+      await loadBrowserHistory();
+    });
+    actions.append(openCurrent, openNew, remove);
+    row.append(main, actions);
+    browserHistoryList.append(row);
+  }
+}
+
+async function loadBrowserHistory(): Promise<void> {
+  const query = browserHistorySearch.value.trim();
+  browserHistoryEntries = await window.posse.browserHistoryList(browserProfileId, query || undefined);
+  renderBrowserHistory();
+}
+
+async function openHistoryEntry(url: string, target: 'current' | 'new'): Promise<void> {
+  if (fileTreeCollapsed) setInspectorCollapsed(false);
+  setInspectorTab('browser');
+  setBrowserHistoryOpen(false);
+  if (target === 'new') await window.posse.browserCreateTab(url, browserProfileId);
+  else await navigateEmbeddedBrowser(url);
+}
+
+function setBrowserHistoryOpen(open: boolean): void {
+  browserHistoryOpen = open;
+  browserHistoryPanel.hidden = !open;
+  browserHistoryPanel.closest('#inspector-browser-panel')?.classList.toggle('browser-history-open', open);
+  browserHistoryBtn.setAttribute('aria-pressed', String(open));
+  if (open) {
+    browserCredentialsMenu.hidden = true;
+    void loadBrowserHistory().then(() => browserHistorySearch.focus());
+  }
+  scheduleBrowserBoundsSync();
 }
 
 async function openSessionLink(url: string, disposition: 'embedded' | 'external'): Promise<void> {
@@ -2607,7 +2927,8 @@ function syncBrowserBounds(): void {
     && !fileTreePanel.classList.contains('collapsed')
     && browserHasPage
     && !browserState.error
-    && !browserOverlayOpen;
+    && !browserOverlayOpen
+    && !browserHistoryOpen;
   window.posse.browserSetBounds({
     x: rect.left,
     y: rect.top,
@@ -2676,7 +2997,7 @@ browserExpandBtn.addEventListener('click', () => {
 browserClearBtn.addEventListener('click', async () => {
   const confirmed = await confirmDangerDialog(
     'Clear browser profile?',
-    'This signs you out of sites and removes cookies, cache, and browser storage. Posse sessions and projects are not affected.',
+    'This signs you out of sites and removes cookies, cache, browser storage, open tabs, and browsing history. Posse sessions and projects are not affected.',
     'Clear data',
   );
   if (!confirmed) return;
@@ -2689,11 +3010,52 @@ browserClearBtn.addEventListener('click', async () => {
   browserHasPage = false;
   browserState = { url: '', title: 'Browser', isLoading: false, canGoBack: false, canGoForward: false, security: 'neutral' };
   browserAddress.value = '';
+  browserHistoryEntries = [];
   renderBrowserState();
+  if (browserHistoryOpen) renderBrowserHistory();
   const result = await window.posse.browserClearProfile();
   showNavToast(result.ok ? 'Browser profile cleared' : (result.error || 'Could not clear browser profile'));
 });
 browserCloseBtn.addEventListener('click', () => setInspectorTab('files'));
+
+// Multi-tab and history controls.
+browserNewTabBtn.addEventListener('click', async () => {
+  await window.posse.browserCreateTab('', browserProfileId);
+  browserAddress.focus();
+});
+browserReopenTabBtn.addEventListener('click', () => { void window.posse.browserReopenTab(); });
+browserProfileSelect.addEventListener('change', () => {
+  browserProfileId = browserProfileSelect.value === 'private' ? 'private' : 'default';
+  if (browserHistoryOpen) void loadBrowserHistory();
+});
+browserHistoryBtn.addEventListener('click', () => setBrowserHistoryOpen(!browserHistoryOpen));
+browserHistoryClose.addEventListener('click', () => setBrowserHistoryOpen(false));
+browserHistorySearch.addEventListener('input', () => {
+  if (browserHistorySearchTimer !== null) clearTimeout(browserHistorySearchTimer);
+  browserHistorySearchTimer = window.setTimeout(() => { void loadBrowserHistory(); }, 120);
+});
+browserHistoryClearRange.addEventListener('click', async () => {
+  const range = historyClearRangeBounds();
+  const label = browserHistoryRange.options[browserHistoryRange.selectedIndex]?.textContent || 'time range';
+  const confirmed = await confirmDangerDialog(
+    `Clear history for ${label}?`,
+    `Removes ${browserProfileId === 'private' ? 'private (session-only)' : 'saved'} history entries in this time range. This cannot be undone.`,
+    'Clear range',
+  );
+  if (!confirmed) return;
+  await window.posse.browserHistoryClearRange(browserProfileId, range.from, range.to);
+  await loadBrowserHistory();
+});
+browserHistoryClearAll.addEventListener('click', async () => {
+  const confirmed = await confirmDangerDialog(
+    'Clear all browser history?',
+    `Removes every ${browserProfileId === 'private' ? 'private (session-only)' : 'saved'} history entry for the ${browserProfileId === 'private' ? 'Private' : 'Default'} profile. This cannot be undone.`,
+    'Clear all',
+  );
+  if (!confirmed) return;
+  await window.posse.browserHistoryClearAll(browserProfileId);
+  await loadBrowserHistory();
+});
 browserRetryBtn.addEventListener('click', async () => {
   const input = browserAddress.value.trim();
   if (!input) {
@@ -2706,6 +3068,7 @@ browserPermissionAllow.addEventListener('click', () => { void resolveBrowserPerm
 browserPermissionDeny.addEventListener('click', () => { void resolveBrowserPermission(false); });
 
 window.posse.onBrowserState((state) => {
+  const tabChanged = state.tabId !== browserState.tabId;
   browserState = state;
   // Navigation changes origin → tokens clear in main; transient UI clears here too.
   browserCredentialsMenu.hidden = true;
@@ -2714,7 +3077,12 @@ window.posse.onBrowserState((state) => {
   browserCredentialsRemembered.hidden = true;
   browserCredentialsRemembered.replaceChildren();
   if (state.url) browserHasPage = true;
+  else if (tabChanged) browserHasPage = false;
   renderBrowserState();
+});
+window.posse.onBrowserTabs((state) => {
+  browserTabs = state;
+  renderBrowserTabs();
 });
 
 // #109: show which agent session controls the browser. The badge only renders when
@@ -2764,6 +3132,11 @@ void window.posse.browserGetState().then((state) => {
   browserState = state;
   browserHasPage = Boolean(state.url);
   renderBrowserState();
+});
+void window.posse.browserGetTabs().then((state) => {
+  if (!state) return;
+  browserTabs = state;
+  renderBrowserTabs();
 });
 // The Sessions tab now renders the Codex-style project navigator into this container.
 const sessionList = document.getElementById('project-nav')!;
