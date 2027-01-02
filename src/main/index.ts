@@ -42,7 +42,8 @@ import {
 import { startBrowserOpsServer, type BrowserOpsServer } from './browser-ops-server';
 import { startChatGptBridgeService, type ChatGptBridge } from './chatgpt-bridge-service';
 
-import { bootstrapRemoteHost, resolveRemoteBundleDir, stopSshTunnel, stopAllSshTunnels } from './remote-bootstrap';
+import { bootstrapRemoteHost, resolveRemoteBundleDir, stopSshTunnel, rekeySshTunnel, stopAllSshTunnels } from './remote-bootstrap';
+import { listSshHosts } from './ssh-config';
 import { AcpManager, getAcpCommand, isAcpEligible, setBrowserMcpConfig, setBrowserBridgeEnabled } from './acp-client';
 import { autoUpdater } from 'electron-updater';
 import buildStamp from './build-stamp.json';
@@ -780,72 +781,6 @@ function expandUserPath(filePath: string): string {
     return path.join(os.homedir(), filePath.slice(2));
   }
   return filePath;
-}
-
-export interface SshHostEntry {
-  host: string;
-  hostName?: string;
-  user?: string;
-}
-
-// Parse an OpenSSH config file into a list of connectable Host aliases.
-// - Collects every pattern on each `Host` line; wildcard-only patterns (containing
-//   `*` or `?`) are skipped since they aren't connectable targets.
-// - HostName/User from the block are attached as display-only hints.
-// - Best-effort follows `Include` directives (one level, relative to ~/.ssh).
-// Pure parsing; the caller wraps in try/catch.
-function parseSshConfig(content: string, seen: Set<string>, out: SshHostEntry[], depth: number): void {
-  // Hosts declared in the current block, awaiting HostName/User hints.
-  let pending: SshHostEntry[] = [];
-  const lines = content.split(/\r?\n/);
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    // Tokens are separated by whitespace or `=` (e.g. `HostName=example.com`).
-    const eq = line.replace(/=/g, ' ');
-    const parts = eq.split(/\s+/);
-    const keyword = (parts.shift() || '').toLowerCase();
-    const args = parts.filter(Boolean);
-    if (keyword === 'host') {
-      pending = [];
-      for (const pattern of args) {
-        if (pattern.includes('*') || pattern.includes('?')) continue;
-        if (pattern.startsWith('!')) continue; // negated pattern, not a target
-        if (seen.has(pattern)) continue;
-        seen.add(pattern);
-        const entry: SshHostEntry = { host: pattern };
-        out.push(entry);
-        pending.push(entry);
-      }
-    } else if (keyword === 'hostname' && args[0]) {
-      for (const e of pending) if (!e.hostName) e.hostName = args[0];
-    } else if (keyword === 'user' && args[0]) {
-      for (const e of pending) if (!e.user) e.user = args[0];
-    } else if (keyword === 'include' && depth < 3) {
-      for (const inc of args) {
-        try {
-          const base = expandUserPath(inc);
-          const resolved = path.isAbsolute(base) ? base : path.join(os.homedir(), '.ssh', base);
-          if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
-            parseSshConfig(fs.readFileSync(resolved, 'utf8'), seen, out, depth + 1);
-          }
-        } catch { /* ignore unreadable include */ }
-      }
-    }
-  }
-}
-
-function listSshHosts(): SshHostEntry[] {
-  try {
-    const configPath = path.join(os.homedir(), '.ssh', 'config');
-    if (!fs.existsSync(configPath)) return [];
-    const content = fs.readFileSync(configPath, 'utf8');
-    const out: SshHostEntry[] = [];
-    parseSshConfig(content, new Set<string>(), out, 0);
-    return out;
-  } catch {
-    return [];
-  }
 }
 
 function spawnEditorCommand(command: string, args: string[]): Promise<OpenEditorResult> {
@@ -3806,9 +3741,9 @@ function registerIPC(): void {
       // checkout without a built bundle still falls back to the script's default behavior.
       const bundleDir = resolveRemoteBundleDir();
       const sourceDir = fs.existsSync(bundleDir) ? bundleDir : undefined;
-      // Pre-compute the connection id so the ssh -L tunnel (if needed) can be keyed to it.
       // The id is derived from baseUrl, but baseUrl isn't known until after bootstrap. Use a
-      // provisional id keyed to the sshHost; addRemoteConnection will re-derive from baseUrl.
+      // provisional id keyed to the sshHost; addRemoteConnection re-derives the real id, then
+      // the ssh -L tunnel (if one was started) is re-keyed to it so removeConnection can stop it.
       const provisionalId = `remote:ssh:${sshHost.replace(/[^a-zA-Z0-9.:_-]/g, '_')}`;
       const { baseUrl, token } = await bootstrapRemoteHost(sshHost, {
         version: app.getVersion(),
@@ -3816,13 +3751,7 @@ function registerIPC(): void {
         connectionId: provisionalId,
       });
       const { id, label } = await addRemoteConnection({ label: sshHost, baseUrl, token, sshHost });
-      // If a tunnel was started under the provisional id, re-key it to the real id.
-      if (provisionalId !== id) {
-        // The tunnel manager keys by id; since we used a provisional id, the tunnel is under
-        // that key. Re-keying isn't supported (the tunnel child is opaque), so just leave it
-        // under the provisional id — stopAllSshTunnels() on app quit still cleans it up, and
-        // connection removal uses the real id (no tunnel to stop in that case, which is fine).
-      }
+      rekeySshTunnel(provisionalId, id);
       bindConnectionToWindow(id, BrowserWindow.fromWebContents(event.sender));
       return { ok: true, id, label, baseUrl };
     } catch (err) {
@@ -3855,6 +3784,8 @@ function registerIPC(): void {
       try { (conn.backend as RemoteServerBackend).dispose?.(); } catch { /* ignore */ }
       connectionRegistry.unregister(target);
       const { id: newId, label } = await addRemoteConnection({ label: conn.label, baseUrl, token, sshHost: conn.sshHost });
+      // A fresh ssh -L tunnel was keyed to the old id; move it under the new one so removal stops it.
+      rekeySshTunnel(target, newId);
       bindConnectionToWindow(newId, BrowserWindow.fromWebContents(event.sender));
       return { ok: true, id: newId, label, baseUrl };
     } catch (err) {

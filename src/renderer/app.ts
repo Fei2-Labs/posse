@@ -21,6 +21,7 @@ import {
 } from './conversation-preferences';
 import QRCode from 'qrcode';
 import { APP_THEMES } from '../shared/app-themes';
+import { buildSshCommand } from '../shared/ssh-host';
 import {
   agentFamilyMatchesTab,
   projectVisibleForAgent,
@@ -7357,9 +7358,7 @@ sshHostBtn?.addEventListener('click', async (e) => {
 // shows in the list with a distinguishable "ssh: <host>" title. Local cwd only matters
 // before the remote shell takes over; an empty cwd makes the daemon fall back to HOME.
 async function openSshSession(host: string): Promise<void> {
-  // ssh aliases are normally bare tokens; quote defensively if odd chars sneak in.
-  const safeHost = /^[A-Za-z0-9._@-]+$/.test(host) ? host : `'${host.replace(/'/g, `'\\''`)}'`;
-  const presetCommand = `ssh ${safeHost}`;
+  const presetCommand = buildSshCommand(host);
   const cwd = currentCwd || cwdInput.value.trim() || '';
   const themeId = resolveThemeId(currentThemeId, cwd || host);
   const result = await window.posse.createPty(cwd, presetCommand, themeId);
@@ -8467,9 +8466,13 @@ function openBootstrapSshDialog(): Promise<void> {
           goBtn.disabled = true;
           return;
         }
-        select.innerHTML = hosts
-          .map((h) => `<option value="${h.host}">${h.host}${h.hostName ? ` (${h.hostName})` : ''}</option>`)
-          .join('');
+        select.textContent = '';
+        for (const h of hosts) {
+          const option = document.createElement('option');
+          option.value = h.host;
+          option.textContent = h.hostName ? `${h.host} (${h.hostName})` : h.host;
+          select.appendChild(option);
+        }
       } catch {
         errorEl.textContent = 'Failed to read ~/.ssh/config';
         goBtn.disabled = true;
