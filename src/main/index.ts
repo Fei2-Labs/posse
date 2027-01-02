@@ -43,7 +43,7 @@ import { startBrowserOpsServer, type BrowserOpsServer } from './browser-ops-serv
 import { startChatGptBridgeService, type ChatGptBridge } from './chatgpt-bridge-service';
 
 import { bootstrapRemoteHost, resolveRemoteBundleDir, stopSshTunnel, stopAllSshTunnels } from './remote-bootstrap';
-import { AcpManager, getAcpCommand, isAcpEligible, setBrowserMcpConfig, setBrowserBridgeEnabled } from './acp-client';
+import { AcpManager, getAcpCommand, isAcpAvailable, normalizeAcpRuntimeChoice, parseAcpModePolicyChoice, setBrowserMcpConfig, setBrowserBridgeEnabled, type AcpRuntimeChoice } from './acp-client';
 import { autoUpdater } from 'electron-updater';
 import buildStamp from './build-stamp.json';
 import {
@@ -242,6 +242,8 @@ interface ClosedSession {
   resumeCommand: string;
   displayName: string;
   closedAt: number;
+  // Runtime the session ran with (#129), so resume restores the same ACP/PTY choice.
+  runtime?: 'acp' | 'pty';
 }
 const CLOSED_SESSIONS_FILE = path.join(app.getPath('userData'), 'closed-sessions.json');
 const MAX_CLOSED_SESSIONS = 20;
@@ -317,7 +319,7 @@ function applyHistoryTitleOverrides(sessions: ProjectSession[]): void {
   }
 }
 
-function addClosedSession(session: { title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string }): void {
+function addClosedSession(session: { title: string; cwd: string; presetCommand: string; resumeId: string; resumeCommand: string; runtime?: 'acp' | 'pty' }): void {
   const list = loadClosedSessions().filter(existing => !session.resumeId
     || existing.resumeId !== session.resumeId
     || existing.presetCommand !== session.presetCommand);
@@ -330,6 +332,7 @@ function addClosedSession(session: { title: string; cwd: string; presetCommand: 
     resumeCommand: session.resumeCommand,
     displayName: getDisplayName(session.presetCommand),
     closedAt: Date.now(),
+    ...(session.runtime ? { runtime: session.runtime } : {}),
   });
   const saved = saveClosedSessions(list);
   safeSend('closed-sessions:update', saved);
@@ -748,28 +751,29 @@ function saveDesktopAlertsPolicy(enabled: boolean): void {
   } catch { /* ignore */ }
 }
 
-// ACP mode policy: when false, ACP-eligible agents open as raw PTY terminals on desktop.
+// Session runtime default (#129): auto follows the ACP allowlist, acp forces the structured
+// view where an ACP command mapping exists, pty forces a raw terminal for any agent.
 // Mobile always uses ACP for eligible agents regardless of this setting.
-// Mirrors the desktop-alerts-policy.json pattern. Missing/malformed file defaults to true.
+// Mirrors the desktop-alerts-policy.json pattern. Missing/malformed file defaults to auto.
 function getAcpModePolicyPath(): string {
   return path.join(app.getPath('userData'), 'acp-mode-policy.json');
 }
 
-let acpModePolicyCache: { useAcpForEligibleAgents: boolean } | null = null;
-function loadAcpModePolicy(): { useAcpForEligibleAgents: boolean } {
+let acpModePolicyCache: { defaultRuntime: AcpRuntimeChoice } | null = null;
+function loadAcpModePolicy(): { defaultRuntime: AcpRuntimeChoice } {
   if (acpModePolicyCache) return acpModePolicyCache;
   try {
     const data = JSON.parse(fs.readFileSync(getAcpModePolicyPath(), 'utf-8'));
-    acpModePolicyCache = { useAcpForEligibleAgents: data.useAcpForEligibleAgents !== false };
+    acpModePolicyCache = { defaultRuntime: parseAcpModePolicyChoice(data) };
   } catch {
-    acpModePolicyCache = { useAcpForEligibleAgents: true };
+    acpModePolicyCache = { defaultRuntime: 'auto' };
   }
   return acpModePolicyCache;
 }
 
-function saveAcpModePolicy(enabled: boolean): void {
+function saveAcpModePolicy(defaultRuntime: AcpRuntimeChoice): void {
   try {
-    fs.writeFileSync(getAcpModePolicyPath(), JSON.stringify({ useAcpForEligibleAgents: enabled }));
+    fs.writeFileSync(getAcpModePolicyPath(), JSON.stringify({ defaultRuntime }));
     acpModePolicyCache = null;
   } catch { /* ignore */ }
 }
@@ -1559,6 +1563,7 @@ function buildConnectionEvents(connId: string): import('./pty-backend').PtyBacke
           presetCommand: session.presetCommand,
           resumeId: session.resumeId,
           resumeCommand: session.resumeCommand || '',
+          runtime: 'pty',
         });
       }
 
@@ -2996,6 +3001,7 @@ function registerIPC(): void {
         presetCommand: session.presetCommand,
         resumeId: session.resumeId,
         resumeCommand: session.resumeCommand || '',
+        runtime: 'pty',
       });
     }
 
@@ -3070,13 +3076,13 @@ function registerIPC(): void {
   });
 
   // ========== ACP (Agent Client Protocol) handlers ==========
-  // Check if a preset command is ACP-compatible (renderer uses this to decide ACP vs PTY).
+  // Check if a preset command uses ACP for the requested runtime choice (#129).
   // ACP is LOCAL-ONLY: remote connections always use PTY (the agent must run on the
-  // local machine where the cwd exists). The renderer also checks, but this is the
-  // authoritative gate.
-  ipcMain.handle('acp:check', (_e, presetCommand: string) => {
+  // local machine where the cwd exists), even when the caller forces ACP. The renderer
+  // also checks, but this is the authoritative gate.
+  ipcMain.handle('acp:check', (_e, presetCommand: string, choice?: string) => {
     if (remoteBackendForEvent(_e)) return false;
-    return isAcpEligible(presetCommand);
+    return isAcpAvailable(presetCommand, choice);
   });
 
   // Create an ACP session (local connections only)
@@ -3129,6 +3135,7 @@ function registerIPC(): void {
           presetCommand: candidate.presetCommand,
           resumeId: candidate.resumeId,
           resumeCommand: typeof candidate.resumeCommand === 'string' ? candidate.resumeCommand : '',
+          runtime: 'acp',
         });
       }
     }
@@ -3201,6 +3208,7 @@ function registerIPC(): void {
           presetCommand: session.presetCommand,
           resumeId: session.resumeId || '',
           resumeCommand: session.resumeCommand || '',
+          runtime: 'pty',
         });
       }
 
@@ -4507,15 +4515,14 @@ function registerIPC(): void {
     return true;
   });
 
-  // ACP mode policy: controls whether ACP-eligible agents open the structured view or a
-  // raw PTY terminal on desktop. Mobile always uses ACP for eligible agents.
-  ipcMain.handle('acp-mode:get', (): boolean => {
-    return loadAcpModePolicy().useAcpForEligibleAgents;
+  // Session runtime default policy (#129). Mobile always uses ACP for eligible agents.
+  ipcMain.handle('acp-mode:get', (): AcpRuntimeChoice => {
+    return loadAcpModePolicy().defaultRuntime;
   });
 
-  ipcMain.handle('acp-mode:set', (_event, enabled: boolean): boolean => {
-    if (typeof enabled !== 'boolean') return false;
-    saveAcpModePolicy(enabled);
+  ipcMain.handle('acp-mode:set', (_event, choice: unknown): boolean => {
+    if (choice !== 'auto' && choice !== 'acp' && choice !== 'pty') return false;
+    saveAcpModePolicy(normalizeAcpRuntimeChoice(choice));
     return true;
   });
 

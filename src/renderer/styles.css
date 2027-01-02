@@ -76,6 +76,32 @@
 }
 .workspace-panel-toggle svg { width: 18px; height: 18px; }
 #file-tree-toggle { margin-left: auto; }
+
+/* Active session runtime badge (#129): keeps ACP vs PTY visible in the workspace bar. */
+.active-runtime-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  margin-left: 2px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.active-runtime-badge[hidden] { display: none; }
+.active-runtime-badge-acp {
+  color: var(--accent, #58a6ff);
+  background: color-mix(in srgb, var(--accent, #58a6ff) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent, #58a6ff) 40%, transparent);
+}
+.active-runtime-badge-pty {
+  color: var(--text-secondary);
+  background: var(--bg-primary);
+  border-color: var(--border-color);
+}
 .workspace-panel-toggle:hover {
   background: var(--hover-bg);
   color: var(--text-primary);
@@ -2288,6 +2314,29 @@ html, body {
   color: var(--text-secondary, #aaa);
 }
 
+/* Session runtime tag (#129): ACP (structured) or PTY (raw terminal). */
+.nav-session-runtime {
+  flex-shrink: 0;
+  height: 14px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 12px;
+  letter-spacing: 0.04em;
+}
+.nav-session-runtime-acp {
+  color: var(--accent, #58a6ff);
+  background: color-mix(in srgb, var(--accent, #58a6ff) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent, #58a6ff) 38%, transparent);
+}
+.nav-session-runtime-pty {
+  color: var(--text-secondary, #8a93a6);
+  background: var(--bg-primary);
+  border-color: var(--border-color);
+}
+
 .nav-session-time {
   flex-shrink: 0;
   font-size: 10px;
@@ -2952,6 +3001,22 @@ html, body {
   cursor: pointer;
 }
 .settings-toggle__copy { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
+.settings-runtime-row { cursor: default; }
+.settings-select {
+  flex: 0 0 auto;
+  height: 32px;
+  min-width: 150px;
+  padding: 0 8px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.settings-select:hover,
+.settings-select:focus-visible { border-color: var(--accent); outline: none; }
 .settings-toggle__title { color: var(--text-primary); font-size: 13px; font-weight: 600; }
 .settings-toggle__description { color: var(--text-secondary); font-size: 12px; line-height: 1.45; }
 .settings-toggle input {
@@ -3147,6 +3212,36 @@ select.ai-form-input {
 
 .nav-popup-menu {
   font-family: var(--font-mono);
+}
+
+/* Agent picker runtime chooser (#129) */
+.agent-picker-menu { min-width: 236px; }
+.agent-picker-runtime {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px 7px;
+  margin-bottom: 3px;
+  border-bottom: 1px solid var(--border-color);
+}
+.agent-picker-runtime-label {
+  font-size: 10px;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+.agent-picker-modes .segmented-btn { padding: 3px 7px; font-size: 10px; }
+.agent-picker-modes .segmented-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.agent-picker-menu .term-context-item.disabled { opacity: 0.45; cursor: not-allowed; }
+.agent-picker-menu .term-context-item.disabled:hover { background: transparent; }
+.agent-picker-hint {
+  padding: 4px 8px 2px;
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  white-space: normal;
 }
 
 /* Confirm popover (e.g. Restart daemon): a wrapped explanatory line above the actions */
@@ -4933,6 +5028,18 @@ details[open] > summary .acp-disclosure-chevron { transform: rotate(90deg); }
   width: 8px; height: 8px;
   border-radius: 50%;
   flex-shrink: 0;
+}
+/* #129: runtime badge shown in an ACP session's statusbar. */
+.acp-sb-runtime {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--accent, #58a6ff) 14%, transparent);
+  color: var(--accent, #58a6ff);
+  border: 1px solid color-mix(in srgb, var(--accent, #58a6ff) 32%, transparent);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 /* #109: badge shown in an ACP session's statusbar while it controls the browser. */
 .acp-sb-browser {
