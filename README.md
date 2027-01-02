@@ -9,6 +9,7 @@ Posse is a desktop app that runs your AI coding CLIs — Claude Code, Codex, Git
 - 📱 **Mobile mirror** – A phone PWA mirrors every live terminal in real time over your LAN. Scan the in-app QR code to pair, then read output and type back from anywhere in the house. Install it to the home screen for a full-screen, app-like experience.
 - 🌐 **Remote access tunnel** – Built-in Cloudflare tunnel (`cloudflared`) exposes the mobile UI on a public URL when you're off the LAN, with a per-session access token.
 - 🔔 **Push, iMessage & desktop alerts** – When a session sits waiting for input, Posse sends a web-push notification to the paired phone, can text you over iMessage/SMS (`POSSE_IMESSAGE_TO`), and posts a native desktop notification with an OS-controlled sound. **Settings → Notifications → Desktop alerts** controls only this local notification and sound (on by default); phone push and iMessage keep working when it is off. A macOS Dock red dot remains until you open the attention-needed session. Desktop alerts are suppressed only while a focused Posse window is already showing the affected session, so background sessions still get your attention. ACP agents trigger the same desktop alert on structured `requestPermission` (decision needed) and `end_turn` (task completed) edges — never from assistant prose or tool-call completion.
+- 🛰️ **SSH remote hosts** – Open a plain `ssh <host>` terminal for any alias in `~/.ssh/config`, or bootstrap a headless Posse backend on a remote host so sessions run there 24/7. See [docs/ssh-remote.md](docs/ssh-remote.md).
 - 🧵 **Background PTY daemon** – Terminal processes live in a long-running daemon, so they keep running when the desktop window closes or restarts for an update.
 - 🖥️ **Standalone terminal client** – The daemon serves its own terminal UI at `http://127.0.0.1:9811/terminal/`, usable while the Electron shell restarts. Open it from the standalone-terminal icon button in the sidebar top bar. It shares the app's mood color themes (Midnight / Dracula / Nord / Solarized / Monokai / Daylight) from a single source of truth (`src/shared/app-themes.ts`).
 - 🗂️ **Project navigator** – A sidebar on the left with **Pinned** and **Projects** sections. Add a folder as a project, expand it to see conversations grouped by agent (Claude / Codex / Copilot / …), and click any session to open it in the center terminal. Each project has a new-conversation button (agent picker), plus pin / rename / remove. Live, closed, and native on-disk history sessions (Claude / Codex / Kiro / Copilot) all surface per project with one-click resume.
@@ -37,6 +38,10 @@ This builds the main / preload / renderer / terminal-client bundles and launches
 | --- | --- | --- |
 | Mobile remote server | `9800` (`POSSE_REMOTE_PORT`) | `0.0.0.0` (LAN) |
 | PTY daemon / standalone terminal | `9811` | `127.0.0.1` |
+
+### SSH remote hosts
+
+**SSH** in the new-session toolbar lists host aliases from `~/.ssh/config` and opens a plain `ssh <host>` terminal. For persistent remote agent sessions, **Bootstrap an SSH host…** in the host switcher deploys and starts the headless backend on the host, then connects the desktop over token auth (Tailscale first, `ssh -L` fallback). Each window binds to one host; open another window to view another host in parallel. Remote-native sessions keep running without the Mac; a borrowed-Mac path is interactive-only. Full notes: [docs/ssh-remote.md](docs/ssh-remote.md).
 
 ## Architecture
 
